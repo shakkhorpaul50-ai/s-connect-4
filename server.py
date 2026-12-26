@@ -4,22 +4,30 @@
 Serves the static frontend from ./web and a small JSON API backed by the
 neural-network + MCTS engine:
 
-    GET  /api/about             -> model + DB info
+    GET  /api/about             -> model + DB + learner info
     GET  /api/state            -> your active game (cookie-based session)
     GET  /api/leaderboard      -> top players by wins
     GET  /api/history          -> your most recent saved games
-    POST /api/reset            -> {"first","difficulty","name"} new game
-    POST /api/move             -> {"col"} player move; AI replies
-    POST /api/undo             -> undo player move + AI reply
-    POST /api/difficulty       -> {"level"} thinking depth for the current game
-    POST /api/name             -> {"name"} set display name (leaderboard)
+    GET  /api/me               -> who is signed in (if anyone)
+    POST /api/register         -> {"username","password"} create account
+    POST /api/login           -> {"username","password"} sign in
+    POST /api/logout          -> sign out
+    POST /api/reset           -> {"first","difficulty","name"} new game
+    POST /api/move            -> {"col"} player move; AI replies
+    POST /api/undo            -> undo player move + AI reply
+    POST /api/difficulty      -> {"level"} thinking depth for the current game
+    POST /api/name            -> {"name"} set display name (leaderboard)
 
 Sessions are per-browser via a `c4` cookie (or `?session=` param / JSON
-"session" field for server-to-server calls). Games are persisted when a
+"session" field for server-to-server calls). Signing in binds the username
+to that session; finished games are then recorded under the account name.
+Accounts are PBKDF2-hashed in the database (`users` table) — without a DB
+they fall back to in-memory, lost on restart. Games are persisted when a
 database is available (`DATABASE_URL` for Neon/Postgres; otherwise local
 SQLite). Without any database the game still works — persistence no-ops.
 
-The model checkpoint (connect4/model.pt) hot-reloads if it is retrained.
+The model checkpoint (connect4/model.pt) hot-reloads whenever it changes,
+which is how the online learner's fine-tunes take effect without a restart.
 """
 from __future__ import annotations
 
@@ -37,12 +45,15 @@ from connect4.game import Board, GameError
 from model import get_net, model_trained
 from store import (DEPTHS, Database, GameSession, SessionPool,
                    open_database)
+from learner import get_learner
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(ROOT, "web")
 
 sessions = SessionPool()
 db: Database
+learner = get_learner()
+_UNSET = object()
 
 
 # --------------------------------------------------------------------- http
@@ -111,7 +122,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         p = urlparse(self.path).path
         if p == "/api/about":
-            self._write_json(200, {"model_trained": model_trained(), "db": db.kind})
+            self._write_json(200, self._about())
         elif p == "/api/state":
             s, token, created = self._get_session()
             self._write_json(200, s.state(), set_cookie=token if created else None)
@@ -120,6 +131,10 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/api/history":
             s, _, _ = self._get_session()
             self._write_json(200, {"games": db.recent_games(s.name, 10)})
+        elif p == "/api/me":
+            s, _, _ = self._get_session()
+            self._write_json(200, {"signed_in": bool(getattr(s, "user", None)),
+                                   "user": getattr(s, "user", None)})
         else:
             self._write_file(p)
 
@@ -179,18 +194,62 @@ class Handler(BaseHTTPRequestHandler):
             self._write_json(200, {"name": s.name},
                              set_cookie=token if created else None)
 
+        elif p == "/api/register":
+            username = db._sanitize_username(payload.get("username", ""))
+            password = str(payload.get("password", ""))
+            if not username:
+                self._write_json(400, {"error": "choose a username (letters, digits, dots)"})
+                return
+            if len(password) < 4:
+                self._write_json(400, {"error": "password must be at least 4 characters"})
+                return
+            if not db.create_user(username, password):
+                self._write_json(409, {"error": "that username is already taken"})
+                return
+            s, token, created = self._get_session(payload)
+            s.user = username
+            s.name = username
+            self._write_json(200, {"user": username, "name": s.name},
+                             set_cookie=token)
+
+        elif p == "/api/login":
+            username = db._sanitize_username(payload.get("username", ""))
+            password = str(payload.get("password", ""))
+            if not db.verify_user(username, password):
+                self._write_json(401, {"error": "wrong username or password"})
+                return
+            s, token, created = self._get_session(payload)
+            s.user = username
+            s.name = username
+            self._write_json(200, {"user": username, "name": s.name},
+                             set_cookie=token)
+
+        elif p == "/api/logout":
+            s, token, created = self._get_session(payload)
+            s.user = None
+            self._write_json(200, {"user": None},
+                             set_cookie=token if created else None)
+
         else:
             self._write_json(404, {"error": "unknown endpoint"})
 
     # -------------------------------------------------------------- logic
     def _maybe_record(self, s: GameSession):
-        """Persist a finished game exactly once."""
+        """Persist a finished game exactly once; feed it to the online learner."""
         out = s.outcome()
         if out is None or getattr(s, "recorded", False):
             return
         s.recorded = True
         dur = int((time.time() - s.started) * 1000)
         db.record_game(s.name, out, s.difficulty, s.board.history, dur)
+        learner.offer(list(s.board.history), out, s.ai_first)
+
+    def _about(self) -> dict:
+        return {
+            "model_trained": model_trained(),
+            "db": db.kind,
+            "learner": learner.status(),
+        }
 
 
 def main():
@@ -204,10 +263,12 @@ def main():
     db = open_database()
     torch.set_num_threads(max(1, os.cpu_count() or 4))
     get_net()
+    learner.start()
     print(f"Connect Four server: http://{args.host}:{args.port}")
     print(f"Model:   {'trained' if model_trained() else 'untrained (vanilla MCTS)'}")
     print(f"Storage: {db.kind}" + (" (games + leaderboard)"
                                    if db.kind != "none" else " (in-memory only)"))
+    print(f"Learner: {learner.status()}")
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"Listening on {args.host}:{args.port}")
     server.serve_forever()

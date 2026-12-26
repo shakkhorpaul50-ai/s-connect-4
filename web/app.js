@@ -9,6 +9,7 @@
   let state = null;          // last state payload
   let busy = false;
   let name = loadName();
+  let user = null;          // signed-in username (null = guest)
 
   function loadName() {
     try { return localStorage.getItem("c4name") || ""; } catch { return ""; }
@@ -71,7 +72,12 @@
         } else if (!p) {
           p = document.createElement("div");
           p.className = "piece " + pieceFor(v, state.you);
-          if (isNew) p.dataset.new = "1";
+          if (isNew) {
+            // created lifted, .land is added two frames later -> smooth fall
+            p.dataset.new = "1";
+          } else {
+            p.classList.add("land");   // existing pieces settle instantly
+          }
           slotEl.appendChild(p);
         }
         if (p) p.classList.toggle("win", winSet.has(r * COLS + c));
@@ -179,7 +185,57 @@
 
   function flashHint(msg) { $("hint").textContent = msg; }
 
-  // ---------------------------------------------------------------- misc
+  // --------------------------------------------------------------- auth
+  function applyUser(u) {
+    user = u;
+    if (u) {
+      $("loginForm").classList.add("hidden");
+      $("guestField").classList.add("hidden");
+      $("signedIn").classList.remove("hidden");
+      $("signedInName").textContent = u;
+      name = u;
+      localStorage.setItem("c4user", u);
+    } else {
+      $("loginForm").classList.remove("hidden");
+      $("guestField").classList.remove("hidden");
+      $("signedIn").classList.add("hidden");
+      name = loadName();
+      $("playerName").value = name;
+    }
+    loadLeaderboard();
+  }
+
+  async function doRegister() {
+    const u = $("username").value.trim();
+    const p = $("password").value;
+    const hint = $("authHint");
+    hint.textContent = "";
+    if (!u) { hint.textContent = "Enter a username."; return; }
+    try {
+      const r = await api("/api/register", { username: u, password: p });
+      applyUser(r.user);
+      flashHint("Account created — welcome, " + r.user + "!");
+    } catch (e) { hint.textContent = e.message; }
+  }
+
+  async function doLogin() {
+    const u = $("username").value.trim();
+    const p = $("password").value;
+    const hint = $("authHint");
+    hint.textContent = "";
+    try {
+      const r = await api("/api/login", { username: u, password: p });
+      applyUser(r.user);
+      flashHint("Signed in as " + r.user + ".");
+    } catch (e) { hint.textContent = e.message; }
+  }
+
+  async function doLogout() {
+    try { await api("/api/logout", {}); } catch { /* ignore */ }
+    applyUser(null);
+  }
+
+  // --------------------------------------------------------------- misc
   function playerName() {
     const v = $("playerName").value.trim() || "anonymous";
     localStorage.setItem("c4name", v);
@@ -263,7 +319,7 @@
     if (e.key >= "1" && e.key <= "7") onColumn(Number(e.key) - 1);
   });
 
-  // model badge
+  // model + learner badge
   fetch("/api/about").then((r) => r.json()).then((a) => {
     const badge = $("modelBadge");
     const t = $("modelText");
@@ -273,10 +329,30 @@
     } else {
       t.textContent = "untrained NN + MCTS";
     }
+    if (a.learner) {
+      const l = a.learner;
+      if (l.enabled) t.textContent += l.training ? " · learning…" : ` · learns online (${l.trains}x)`;
+    }
     if (a.db && a.db !== "none") {
       t.textContent += " · " + (a.db === "postgres" ? "Neon" : "sqlite");
     }
   }).catch(() => { $("modelText").textContent = "AI offline"; });
+
+  // restore a signed-in session, if the server remembers it
+  api("/api/me").then((r) => {
+    if (r.signed_in) {
+      applyUser(r.user);
+      $("playerName").value = "";
+      $("username").value = r.user;
+    }
+  }).catch(() => {});
+
+  // auth wiring
+  $("signIn").addEventListener("click", doLogin);
+  $("register").addEventListener("click", doRegister);
+  $("signOut").addEventListener("click", doLogout);
+  [$("username"), $("password")].forEach((el) =>
+    el.addEventListener("keydown", (e) => { if (e.key === "Enter") doLogin(); }));
 
   // boot
   buildBoard();

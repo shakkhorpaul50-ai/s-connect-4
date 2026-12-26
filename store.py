@@ -1,19 +1,29 @@
-"""Multi-user game sessions + persistence.
+"""Multi-user game sessions, user accounts, and persistence.
 
-Sessions are in-memory (keyed by an opaque token carried in a cookie or the
+Game sessions are in-memory (keyed by an opaque token in a cookie or the
 `session` query param), so any number of browsers can play at once.
+
+User accounts (username + password) live in the database when one is
+available; passwords are PBKDF2-HMAC-SHA256 hashed with a per-user salt.
+Without a database, accounts fall back to an in-memory store (lost on
+restart).
 
 Persistence is pluggable:
   * Postgres (Neon)  — used when DATABASE_URL is set (production / Render)
   * SQLite file     — local development, zero dependencies
 
-If the database is unreachable the game still works; persistence just
-silently no-ops (and logs once) so a DB outage can't break playability.
+A broken or unreachable database never takes the app down: Postgres
+falls back to SQLite at boot, and pg connections are retried lazily when
+Neon's pooler drops idle connections after a free-tier sleep.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
+import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -41,6 +51,7 @@ class GameSession:
         self.started = time.time()
         self.undo_stack: list[int] = []
         self.recorded = False
+        self.user: str | None = None      # signed-in account (None = guest)
         self.ai_last_ms = 0.0
         self.last_active = time.time()
         if self.ai_first:
@@ -104,6 +115,8 @@ class GameSession:
             "history": list(b.history),
             "difficulty": self.difficulty,
             "ai_last_ms": self.ai_last_ms,
+            "name": self.name,
+            "user": self.user,
         }
 
 
@@ -150,8 +163,8 @@ class SessionPool:
 class Database:
     """SQLite (local) or Postgres/Neon (DATABASE_URL) persistence.
 
-    All methods are no-ops that log a warning when the connection is dead,
-    so the game stays playable without a database.
+    If the database is unreachable the game still works; persistence just
+    silently no-ops (and logs once) so a DB outage can't break playability.
     """
 
     def __init__(self, url: str | None = None):
@@ -159,17 +172,47 @@ class Database:
         self.conn = None
         self._lock = threading.Lock()
         self._broken = False
+        self._mem_users: dict[str, str] = {}   # user_id -> "salt:hash" (no-DB fallback)
+        self._mem_user_failures = 0
         if url:
-            self.kind = "postgres"
-            self._connect_pg(url)
-        else:
+            # Try Postgres first, then fall back to SQLite.
+            pg_ok = self._connect_pg_retry(url)
+            if not pg_ok:
+                print(f"[db] falling back to SQLite after PG connect failed")
+                url = None  # force sqlite path below
+        if not url:
             self.kind = "sqlite"
             self._connect_sqlite()
+        else:
+            # pg succeeded
+            self.kind = "postgres"
 
     # -- setup ------------------------------------------------------------
+    def _connect_pg_retry(self, url: str, retries: int = 3, delay: float = 1.0):
+        """Attempt to connect to Postgres with a simple retry loop.
+
+        The free-tier Neon pooler can drop idle connections after a
+        period of inactivity.  If the first attempt fails we retry
+        ``retries`` times, backing off ``delay`` seconds each time, and
+        fall back to SQLite if we still have no connection.
+        """
+        import psycopg
+
+        for i in range(retries):
+            try:
+                self._connect_pg(url)
+                return True
+            except Exception as e:
+                if i == retries - 1:
+                    print(f"[db:postgres] connection failed after {retries} attempts: {e}")
+                    return False
+                print(f"[db:postgres] attempt {i + 1} failed, retrying: {e}")
+                time.sleep(delay)
+        return False
+
     def _connect_pg(self, url: str):
-        import psycopg  # lazy: only needed when DATABASE_URL is set
-        # Neon's pooler is PgBouncer: disable server-side prepared statements
+        import psycopg
+
         kwargs = {"prepare_threshold": None} if "neon.tech" in url else {}
         self.conn = psycopg.connect(url, **kwargs, autocommit=True)
         self._init_schema_pg()
@@ -179,6 +222,50 @@ class Database:
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self._init_schema_sqlite()
 
+    # -- (re)connect / keep alive ---------------------------------------
+    def _reconnect_pg(self) -> bool:
+        """Re-establish a Postgres connection (Neon pooler drops idle
+        connections on the free tier). Called from _safe on error.
+        Returns True if a fresh connection was obtained."""
+        import psycopg
+
+        try:
+            if self.conn is not None:
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        try:
+            url = os.environ.get("DATABASE_URL", "")
+            if url.startswith("postgresql://"):
+                url = url.replace("postgresql://", "postgres://", 1)
+            if not url:
+                return False
+            self._connect_pg(url)
+            print("[db:postgres] reconnected")
+            return True
+        except Exception as e:
+            print(f"[db:postgres] reconnect failed: {e}")
+            return False
+
+    def _reconnect_sqlite(self) -> bool:
+        try:
+            if self.conn is not None:
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
+            self._connect_sqlite()
+            print("[db:sqlite] reconnected")
+            return True
+        except Exception as e:
+            print(f"[db:sqlite] reconnect failed: {e}")
+            return False
+
+    # -- (re)init schema ---------------------------------------------------
     def _init_schema_sqlite(self):
         with self._lock:
             c = self.conn
@@ -199,6 +286,11 @@ class Database:
               losses INTEGER NOT NULL DEFAULT 0,
               draws INTEGER NOT NULL DEFAULT 0,
               updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE IF NOT EXISTS users (
+              user_id TEXT PRIMARY KEY,
+              password_hash TEXT NOT NULL,
+              created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
             """)
             c.commit()
@@ -223,6 +315,11 @@ class Database:
               draws INTEGER NOT NULL DEFAULT 0,
               updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
+            CREATE TABLE IF NOT EXISTS users (
+              user_id TEXT PRIMARY KEY,
+              password_hash TEXT NOT NULL,
+              created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            );
             """)
             try:
                 c.execute("CREATE INDEX IF NOT EXISTS idx_games_user ON games(user_id, id DESC)")
@@ -231,17 +328,155 @@ class Database:
 
     # -- safe wrapper -----------------------------------------------------
     def _safe(self, fn):
+        """Run a DB operation, auto-reconnecting once on failure.
+
+        On the first error we try to reconnect (Neon's free-tier pooler
+        drops idle connections after a sleep; SQLite is rarely an issue).
+        If the reconnect fails we mark the DB broken and let the game
+        keep running — persistence just no-ops.
+        """
         if self.conn is None or self._broken:
             return
         with self._lock:
             try:
                 fn()
-            except Exception as e:  # keep the game alive
-                if not self._broken:
+            except Exception as e:
+                if self._broken:
+                    return
+                print(f"[db:{self.kind}] error, attempting reconnect: {e}")
+                ok = self._reconnect_pg() if self.kind == "postgres" else self._reconnect_sqlite()
+                if not ok:
                     print(f"[db:{self.kind}] disabled after error: {e}")
                     self._broken = True
+                    return
+                try:
+                    fn()
+                except Exception as e2:
+                    print(f"[db:{self.kind}] disabled after error: {e2}")
+                    self._broken = True
 
-    # -- API --------------------------------------------------------------
+    # -- user accounts ----------------------------------------------------
+    @staticmethod
+    def _sanitize_username(name: str) -> str:
+        """Lowercase, strip, and restrict to [a-z0-9._-] up to 32 chars."""
+        s = re.sub(r"[^a-z0-9._-]", "", (name or "").lower()).strip(".")
+        return s[:32]
+
+    def _hash_password(self, password: str, salt: bytes) -> str:
+        """Return a PBKDF2-hashed password string (base64-encoded)."""
+        dk = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), salt, 10_000, dklen=32
+        )
+        # Store as: salt_hex:hash_hex
+        return f"{salt.hex()}:{dk.hex()}"
+
+    def _verify_password(self, password: str, stored: str) -> bool:
+        """Check a password against a previously stored hash."""
+        try:
+            salt_hex, hash_hex = stored.split(":", 1)
+            salt = bytes.fromhex(salt_hex)
+            dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 10_000, dklen=32)
+            expected = dk.hex()
+            return hmac.compare_digest(expected, hash_hex)
+        except Exception:
+            return False
+
+    def create_user(self, user_id: str, password: str) -> bool:
+        """Create a new user. Returns True if created, False if user exists
+        or the input is invalid. Falls back to an in-memory store when the
+        database is unavailable, so login still works (lost on restart)."""
+        user_id = self._sanitize_username(user_id)
+        if not user_id or not password or len(password) < 4 or len(user_id) > 32:
+            return False
+
+        # If the DB is broken, use the in-memory fallback.
+        if self.conn is None or self._broken:
+            with self._lock:
+                if user_id in self._mem_users:
+                    return False
+                self._mem_users[user_id] = self._hash_password(password, secrets.token_bytes(16))
+            print("[db] create_user in-memory fallback (no live DB)")
+            return True
+
+        inserted = False
+
+        def fn():
+            nonlocal inserted
+            if self.kind == "postgres":
+                cur = self.conn.execute(
+                    "INSERT INTO users (user_id, password_hash) VALUES (%s, %s) "
+                    "ON CONFLICT (user_id) DO NOTHING",
+                    (user_id, self._hash_password(password, secrets.token_bytes(16))),
+                )
+            else:
+                cur = self.conn.execute(
+                    "INSERT OR IGNORE INTO users (user_id, password_hash) VALUES (?, ?)",
+                    (user_id, self._hash_password(password, secrets.token_bytes(16))),
+                )
+            inserted = getattr(cur, "rowcount", -1) == 1
+
+        self._safe(fn)
+        return inserted
+
+    def verify_user(self, user_id: str, password: str) -> bool:
+        """Verify a user's password. Returns True if correct."""
+        user_id = self._sanitize_username(user_id)
+        if not user_id:
+            return False
+
+        # In-memory fallback if the DB is down.
+        if self.conn is None or self._broken:
+            with self._lock:
+                stored = self._mem_users.get(user_id)
+            if stored is None:
+                return False
+            return self._verify_password(password, stored)
+
+        stored = self._fetch_stored_hash(user_id)
+        if stored is None:
+            return False
+        return self._verify_password(password, stored)
+
+    def _fetch_stored_hash(self, user_id: str) -> str | None:
+        """Fetch the stored password hash for user_id, or None."""
+        out: dict[str, str | None] = {"val": None}
+
+        def fetch():
+            if self.kind == "postgres":
+                cur = self.conn.execute(
+                    "SELECT password_hash FROM users WHERE user_id = %s", (user_id,)
+                )
+            else:
+                cur = self.conn.execute(
+                    "SELECT password_hash FROM users WHERE user_id = ?", (user_id,)
+                )
+            row = cur.fetchone()
+            out["val"] = row[0] if row else None
+
+        self._safe(fetch)
+        return out["val"]
+
+    def user_score(self, user_id: str) -> dict | None:
+        """Return {wins, losses, draws} for a user, or None if unknown."""
+        if not user_id:
+            return None
+        out: dict[str, dict | None] = {"val": None}
+
+        def fetch():
+            if self.kind == "postgres":
+                cur = self.conn.execute(
+                    "SELECT wins, losses, draws FROM scores WHERE user_id = %s", (user_id,)
+                )
+            else:
+                cur = self.conn.execute(
+                    "SELECT wins, losses, draws FROM scores WHERE user_id = ?", (user_id,)
+                )
+            r = cur.fetchone()
+            out["val"] = {"wins": r[0], "losses": r[1], "draws": r[2]} if r else None
+
+        self._safe(fetch)
+        return out["val"]
+
     def record_game(self, user: str, result: str, difficulty: str,
                     moves: list[int], duration_ms: int) -> None:
         col = "wins" if result == "you" else "losses" if result == "ai" else "draws"

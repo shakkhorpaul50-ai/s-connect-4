@@ -38,7 +38,27 @@
       </div>
 
       <div class="controls">
-        <div class="field name-field">
+        <div class="field account" id="loginForm">
+          <label for="username">Sign in</label>
+          <input type="text" id="username" maxlength="32" placeholder="username" autocomplete="username"
+                 autocapitalize="none" spellcheck="false">
+          <input type="password" id="password" minlength="4" placeholder="password" autocomplete="current-password">
+          <div class="actions auth-actions">
+            <button class="btn primary" id="signIn">Sign in</button>
+            <button class="btn" id="register">Create account</button>
+          </div>
+          <p class="hint auth-hint" id="authHint"></p>
+        </div>
+
+        <div class="field account signed-in-box hidden" id="signedIn">
+          <label>Account</label>
+          <div class="signed-in-row">
+            <span class="user-chip" id="signedInName">—</span>
+            <button class="btn small" id="signOut">Sign out</button>
+          </div>
+        </div>
+
+        <div class="field name-field" id="guestField">
           <label for="playerName">Name</label>
           <input type="text" id="playerName" maxlength="32" placeholder="anonymous" autocomplete="off">
         </div>
