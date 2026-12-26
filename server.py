@@ -31,6 +31,7 @@ which is how the online learner's fine-tunes take effect without a restart.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import secrets
@@ -78,33 +79,27 @@ def _rate_limited(ip: str) -> bool:
     return False
 
 
-# --------------------------------------------------------------------- http
-# CSRF protection: store token in session and require it on POST requests
+def _client_ip(handler: "Handler") -> str:
+    """Return the real client IP when running behind a trusted proxy."""
+    if os.environ.get("C4_TRUST_PROXY", "0").lower() in ("1", "true", "yes", "on"):
+        forwarded = handler.headers.get("X-Forwarded-For", "")
+        first = forwarded.split(",")[0].strip()
+        if first:
+            return first
+    return handler.client_address[0]
 
+
+# --------------------------------------------------------------------- http
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quiet
         pass
 
-    # -------------------------------------------------------------- CSRF helper
-    def _csrf_token(self) -> str:
-        """Generate or retrieve CSRF token for this session's cookie."""
-        # Try to get existing token from request
-        token = self._token_from_request(None)
-        if token and sessions.get(token):
-            return token
-        # Generate new one tied to current session
-        return secrets.token_hex(16)
-
     # -------------------------------------------------------------- helpers
     def _cookie(self, token: str) -> str:
-        secure = ""
         is_https = (self.headers.get("X-Forwarded-Proto", "").lower() == "https"
                     or self.headers.get("HTTPS", "").lower() == "on")
-        if is_https:
-            secure = "; Secure"
-        # SameSite=None required for cross-site when not HTTPS; keep Lax otherwise
-        same_site = "None" if not is_https else "Lax"
-        return f"c4={token}; Path=/; Max-Age=2592000; HttpOnly; SameSite={same_site}{secure}"
+        secure = "; Secure" if is_https else ""
+        return f"c4={token}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax{secure}"
 
     # -------------------------------------------------------------- helpers
     def _read_json(self) -> dict:
@@ -144,6 +139,10 @@ class Handler(BaseHTTPRequestHandler):
             d.setdefault("name", payload.get("name", ""))
         return sessions.get_or_create(token, d)
 
+    def _existing_session(self, payload: dict | None = None) -> GameSession | None:
+        token = self._token_from_request(payload)
+        return sessions.get(token) if token else None
+
     def _fetch_old_user(self, old_token: str | None) -> str | None:
         """Fetch the username from an old session token, if it existed."""
         if not old_token:
@@ -155,7 +154,7 @@ class Handler(BaseHTTPRequestHandler):
             return old.user
 
     def _write_json(self, code: int, obj: dict, set_cookie: str | None = None):
-        body = json.dumps(obj).encode()
+        body = json.dumps(obj, default=str).encode()
         self.send_response(code)
         if set_cookie:
             self.send_header("Set-Cookie", self._cookie(set_cookie))
@@ -208,15 +207,23 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/api/leaderboard":
             self._write_json(200, {"leaderboard": db.leaderboard(15)})
         elif p == "/api/history":
-            s, _, _ = self._get_session()
+            s = self._existing_session()
+            if s is None:
+                self._write_json(200, {"games": []})
+                return
             with s.lock:
                 key = s.storage_key()
-            self._write_json(200, {"games": db.recent_games(key, 10)})
+                csrf = s.csrf_token
+            self._write_json(200, {"games": db.recent_games(key, 10), "csrf": csrf})
         elif p == "/api/me":
-            s, _, _ = self._get_session()
+            s = self._existing_session()
+            if s is None:
+                self._write_json(200, {"signed_in": False, "user": None})
+                return
             with s.lock:
                 u = s.user
-            self._write_json(200, {"signed_in": bool(u), "user": u})
+                csrf = s.csrf_token
+            self._write_json(200, {"signed_in": bool(u), "user": u, "csrf": csrf})
         else:
             self._write_file(p)
 
@@ -230,46 +237,39 @@ class Handler(BaseHTTPRequestHandler):
             self._write_json(400, {"error": str(e)})
             return
 
-        # Resolve session token first (from JSON, query, or cookie)
+        # CSRF check: require X-CSRF-Token matching the session's per-session token.
+        # Requests with no live session (first state/reset/register/login) are exempt.
         session_token = self._token_from_request(payload)
-
-        # CSRF check: require X-CSRF-Token header matching session token,
-        # or fall back to session cookie as CSRF token.
-        # Skip CSRF if no session exists yet (initial request).
         if session_token:
-            csrf_token = self.headers.get("X-CSRF-Token", "")
-            if not csrf_token:
-                csrf_token = session_token
-            if not csrf_token or csrf_token != session_token:
-                self._write_json(403, {"error": "CSRF token required or invalid"})
-                return
-
-        # If no session yet, allow the request through (CSRF will be checked
-        # on subsequent requests now that a session exists)
+            csrf_session = sessions.get(session_token)
+            if csrf_session is not None:
+                with csrf_session.lock:
+                    expected_csrf = csrf_session.csrf_token
+                csrf_token = self.headers.get("X-CSRF-Token", "")
+                if not csrf_token or not hmac.compare_digest(csrf_token, expected_csrf):
+                    self._write_json(403, {"error": "CSRF token required or invalid"})
+                    return
 
         if p == "/api/reset":
             old_token = self._token_from_request(payload)
             name = payload.get("name", "")
+            if not isinstance(name, str):
+                name = ""
             first = payload.get("first", "player")
-
-            # FIX: Validate first parameter
             VALID_FIRST = {"player", "ai"}
-            if first not in VALID_FIRST:
+            if not isinstance(first, str) or first not in VALID_FIRST:
                 first = "player"
+            difficulty = payload.get("difficulty", "medium")
+            if not isinstance(difficulty, str) or difficulty not in DEPTHS:
+                difficulty = "medium"
 
-            s = GameSession(
-                first=first,
-                difficulty=payload.get("difficulty", "medium"),
-                name=name,
-            )
+            s = GameSession(first=first, difficulty=difficulty, name=name)
 
-            # FIX: Preserve user from old session if resuming (BEFORE removing old session)
             if old_token:
                 if old_user := self._fetch_old_user(old_token):
                     s.user = old_user
                     s.name = old_user
 
-            # FIX: Remove old session AFTER fetching user to prevent session fixation
             if old_token:
                 sessions.remove(old_token)
 
@@ -278,21 +278,21 @@ class Handler(BaseHTTPRequestHandler):
             self._write_json(200, s.state(), set_cookie=token)
 
         elif p == "/api/move":
-            s, token, created = self._get_session(payload)
-            if created:
+            s = self._existing_session(payload)
+            if s is None:
                 self._write_json(400, {"error": "call /api/reset first"})
                 return
             try:
                 s.player_move(int(payload.get("col", -1)))
-            except (GameError, ValueError, TypeError) as e:
+            except (GameError, ValueError, TypeError, OverflowError) as e:
                 self._write_json(400, {"error": str(e)})
                 return
             self._maybe_record(s)          # your move may have ended the game
             self._write_json(200, s.state())
 
         elif p == "/api/ai_move":
-            s, token, created = self._get_session(payload)
-            if created:
+            s = self._existing_session(payload)
+            if s is None:
                 self._write_json(400, {"error": "call /api/reset first"})
                 return
             try:
@@ -304,8 +304,8 @@ class Handler(BaseHTTPRequestHandler):
             self._write_json(200, s.state())
 
         elif p == "/api/undo":
-            s, token, created = self._get_session(payload)
-            if created:
+            s = self._existing_session(payload)
+            if s is None:
                 self._write_json(400, {"error": "call /api/reset first"})
                 return
             try:
@@ -319,28 +319,33 @@ class Handler(BaseHTTPRequestHandler):
             s, token, created = self._get_session(payload)
             level = payload.get("level", "medium")
             VALID_DIFFICULTIES = set(DEPTHS.keys())
-            if level not in VALID_DIFFICULTIES:
+            if not isinstance(level, str) or level not in VALID_DIFFICULTIES:
                 level = "medium"
             with s.lock:
                 s.difficulty = level
-            out = s.difficulty
-            self._write_json(200, {"difficulty": out},
+                out = s.difficulty
+                csrf = s.csrf_token
+            self._write_json(200, {"difficulty": out, "csrf": csrf},
                              set_cookie=token if created else None)
 
         elif p == "/api/name":
             s, token, created = self._get_session(payload)
+            raw_name = payload.get("name", s.name)
             with s.lock:
-                s.name = str(payload.get("name", s.name)).strip()[:32] or "anonymous"
+                name = raw_name if isinstance(raw_name, str) else s.name
+                s.name = name.strip()[:32] or "anonymous"
                 out = s.name
-            self._write_json(200, {"name": out},
+                csrf = s.csrf_token
+            self._write_json(200, {"name": out, "csrf": csrf},
                              set_cookie=token if created else None)
 
         elif p == "/api/register":
-            if _rate_limited(self.client_address[0]):
+            if _rate_limited(_client_ip(self)):
                 self._write_json(429, {"error": "too many attempts, try again shortly"})
                 return
             username = db._sanitize_username(payload.get("username", ""))
-            password = str(payload.get("password", ""))
+            raw_password = payload.get("password", "")
+            password = raw_password if isinstance(raw_password, str) else ""
             if not username:
                 self._write_json(400, {"error": "choose a username (letters, digits, dots)"})
                 return
@@ -356,15 +361,17 @@ class Handler(BaseHTTPRequestHandler):
             with s.lock:
                 s.user = username
                 s.name = username
-            self._write_json(200, {"user": username, "name": username},
+            csrf = s.rotate_csrf()
+            self._write_json(200, {"user": username, "name": username, "csrf": csrf},
                              set_cookie=token)
 
         elif p == "/api/login":
-            if _rate_limited(self.client_address[0]):
+            if _rate_limited(_client_ip(self)):
                 self._write_json(429, {"error": "too many attempts, try again shortly"})
                 return
             username = db._sanitize_username(payload.get("username", ""))
-            password = str(payload.get("password", ""))
+            raw_password = payload.get("password", "")
+            password = raw_password if isinstance(raw_password, str) else ""
             if not db.verify_user(username, password):
                 self._write_json(401, {"error": "wrong username or password"})
                 return
@@ -374,7 +381,8 @@ class Handler(BaseHTTPRequestHandler):
             with s.lock:
                 s.user = username
                 s.name = username
-            self._write_json(200, {"user": username, "name": username},
+            csrf = s.rotate_csrf()
+            self._write_json(200, {"user": username, "name": username, "csrf": csrf},
                              set_cookie=token)
 
         elif p == "/api/logout":
@@ -384,7 +392,8 @@ class Handler(BaseHTTPRequestHandler):
             with s.lock:
                 s.user = None
                 s.name = "anonymous"
-            self._write_json(200, {"user": None}, set_cookie=token)
+            csrf = s.rotate_csrf()
+            self._write_json(200, {"user": None, "csrf": csrf}, set_cookie=token)
 
         else:
             self._write_json(404, {"error": "unknown endpoint"})

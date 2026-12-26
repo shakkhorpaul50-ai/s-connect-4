@@ -53,12 +53,14 @@ class GameSession:
     def __init__(self, first: str = "player", difficulty: str = "medium", name: str = ""):
         self.lock = threading.RLock()
         self.board = Board()
-        self.ai_first = (first == "ai")
-        self.difficulty = difficulty if difficulty in DEPTHS else "medium"
+        self.ai_first = first == "ai"
+        self.difficulty = difficulty if isinstance(difficulty, str) and difficulty in DEPTHS else "medium"
         # The difficulty the game started at; recorded with the game so a
         # mid-game switch doesn't relabel the whole game.
         self.game_difficulty = self.difficulty
-        self.name = (name or "").strip()[:32] or "anonymous"
+        raw_name = name if isinstance(name, str) else ""
+        self.name = raw_name.strip()[:32] or "anonymous"
+        self.csrf_token = secrets.token_hex(16)
         self.started = time.time()
         self.undo_stack: list[int] = []
         self.recorded = False
@@ -79,6 +81,11 @@ class GameSession:
     def storage_key(self) -> str:
         """Key used in the DB: the account name, or a guest-namespaced name."""
         return self.user if self.user else GUEST_PREFIX + self.name
+
+    def rotate_csrf(self) -> str:
+        with self.lock:
+            self.csrf_token = secrets.token_hex(16)
+            return self.csrf_token
 
     def outcome(self) -> str | None:
         """'you' | 'ai' | 'draw' once the game is over, else None."""
@@ -156,6 +163,7 @@ class GameSession:
                 "ai_last_ms": self.ai_last_ms,
                 "name": self.name,
                 "user": self.user,
+                "csrf": self.csrf_token,
             }
 
 
@@ -253,7 +261,7 @@ class Database:
         self._sqlite_path = (sqlite_path
                              or os.environ.get("C4_DB_PATH", "").strip()
                              or os.path.join(ROOT, "c4.db"))
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._broken = False
         self._mem_users: dict[str, str] = {}   # user_id -> "salt:hash" (no-DB fallback)
         self._mem_user_failures = 0
@@ -428,7 +436,9 @@ class Database:
     @staticmethod
     def _sanitize_username(name: str) -> str:
         """Lowercase, strip, and restrict to [a-z0-9._-] up to 32 chars."""
-        s = re.sub(r"[^a-z0-9._-]", "", (name or "").lower()).strip(".")
+        if not isinstance(name, str):
+            return ""
+        s = re.sub(r"[^a-z0-9._-]", "", name.lower()).strip(".")
         return s[:32]
 
     def _hash_password(self, password: str, salt: bytes) -> str:
@@ -462,7 +472,8 @@ class Database:
         or the input is invalid. Falls back to an in-memory store when the
         database is unavailable, so login still works (lost on restart)."""
         user_id = self._sanitize_username(user_id)
-        if not user_id or not password or len(password) < MIN_PASSWORD or len(user_id) > 32:
+        if (not user_id or not isinstance(password, str) or not password
+                or len(password) < MIN_PASSWORD or len(user_id) > 32):
             return False
 
         # Hash outside the DB lock (600k PBKDF2 iterations are not instant).
@@ -492,7 +503,8 @@ class Database:
                     "INSERT OR IGNORE INTO users (user_id, password_hash) VALUES (?, ?)",
                     (user_id, pw_hash),
                 )
-            inserted = getattr(cur, "rowcount", -1) == 1
+                inserted = getattr(cur, "rowcount", -1) == 1
+                self.conn.commit()
 
         self._safe(fn)
         return inserted
@@ -500,19 +512,24 @@ class Database:
     def verify_user(self, user_id: str, password: str) -> bool:
         """Verify a user's password. Returns True if correct."""
         user_id = self._sanitize_username(user_id)
-        if not user_id:
+        if not user_id or not isinstance(password, str):
             return False
+
+        dummy_hash = (f"pbkdf2_sha256${PBKDF2_ITERATIONS}$"
+                      f"{'00' * 16}${'00' * 32}")
 
         # In-memory fallback if the DB is down.
         if self.conn is None or self._broken:
             with self._lock:
                 stored = self._mem_users.get(user_id)
             if stored is None:
+                self._verify_password(password, dummy_hash)
                 return False
             return self._verify_password(password, stored)
 
         stored = self._fetch_stored_hash(user_id)
         if stored is None:
+            self._verify_password(password, dummy_hash)
             return False
         return self._verify_password(password, stored)
 
@@ -625,6 +642,8 @@ class Database:
                 row = dict(zip(["id", "result", "difficulty", "moves",
                                 "duration_ms", "created_at"], r))
                 row["moves"] = json.loads(row["moves"]) if isinstance(row["moves"], str) else row["moves"]
+                if hasattr(row["created_at"], "isoformat"):
+                    row["created_at"] = row["created_at"].isoformat()
                 rows.append(row)
         self._safe(fn)
         return rows

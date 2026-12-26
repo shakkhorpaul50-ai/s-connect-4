@@ -52,7 +52,11 @@ def _play_game(net: ConnectFourNet, mcts_depth: int,
         pi = policy_from_mcts(root, temperature=tau)
         legal = b.legal_moves()
         pi[~np.isin(np.arange(7), legal)] = 0.0   # zero illegal moves
-        pi = pi / (pi.sum() or 1.0)
+        probs = pi.astype(np.float64)
+        total = float(probs.sum())
+        if total > 0:
+            probs /= total
+            col = int(rng.choice(len(probs), p=probs))
         x = encode_board(b)
         b.make_move(col)
         targets.append((x, pi, 0))  # fill outcome after the game
@@ -166,7 +170,9 @@ def _heuristic_col(b: Board, me: int) -> int:
             return c
     # 2. block opponent's win
     for c in b.legal_moves():
-        b2 = b.copy(); b2.make_move(c)
+        b2 = b.copy()
+        b2.to_move = opp
+        b2.make_move(c)
         if b2.winner == opp:
             return c
     # 3. otherwise: prefer the centre

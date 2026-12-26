@@ -85,3 +85,16 @@ def test_offer_ignores_short_and_disabled():
     off = L.OnlineLearner(enabled=False)
     off.offer([3, 3, 4, 4], "you", False)
     assert off.buffer == [] and off.new_games == 0
+
+
+def test_rejected_cycle_keeps_games_and_sets_cooldown(monkeypatch):
+    ol = L.OnlineLearner(enabled=True)
+    for _ in range(L.MIN_GAMES):
+        ol.offer([3, 3, 4, 4], "draw", False)
+    monkeypatch.setattr(ol, "_run_cycle", lambda games: False)
+    ol._train_cycle()
+    assert len(ol.buffer) == L.MIN_GAMES
+    assert ol.new_games == L.MIN_GAMES
+    assert ol.training is False
+    assert ol.last_trains_at
+    assert ol._due() is False

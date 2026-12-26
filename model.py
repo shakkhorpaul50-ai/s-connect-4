@@ -38,9 +38,12 @@ def get_net() -> ConnectFourNet:
         if _net is not None and stamp == _stamp:
             return _net
         if stamp is None:
-            n = ConnectFourNet()
-            if _stamp is not None:
-                print("[model] checkpoint missing; using untrained network")
+            if _net is not None:
+                n = _net
+                if _stamp is not None:
+                    print("[model] checkpoint missing; keeping previous network")
+            else:
+                n = ConnectFourNet()
         else:
             try:
                 state = torch.load(MODEL_PATH, map_location="cpu", weights_only=True)

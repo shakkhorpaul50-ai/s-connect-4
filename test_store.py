@@ -1,5 +1,6 @@
 """Persistence, auth, and session tests against an isolated temp SQLite DB."""
 import hashlib
+import sqlite3
 import threading
 
 import pytest
@@ -29,6 +30,32 @@ def test_legacy_password_hash_still_verifies(tmp_path):
     salt = b"0123456789abcdef"
     dk = hashlib.pbkdf2_hmac("sha256", b"oldpass", salt, 10_000, dklen=32)
     assert db._verify_password("oldpass", f"{salt.hex()}:{dk.hex()}")
+
+
+def test_sqlite_user_creation_is_committed(tmp_path):
+    db = make_db(tmp_path)
+    assert db.create_user("alice", "correct-horse")
+    con = sqlite3.connect(str(tmp_path / "test.db"))
+    assert con.execute("SELECT COUNT(*) FROM users WHERE user_id = 'alice'").fetchone()[0] == 1
+    con.close()
+
+
+def test_db_reconnect_does_not_deadlock(tmp_path):
+    db = make_db(tmp_path)
+    db.conn.close()
+    done = threading.Event()
+    result = {}
+
+    def run():
+        result["score"] = db.user_score("alice")
+        done.set()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    assert done.wait(5.0)
+    t.join(timeout=1.0)
+    assert result["score"] is None
+    assert db._broken is False
 
 
 def test_leaderboard_excludes_guests_and_guest_keys_do_not_collide(tmp_path):

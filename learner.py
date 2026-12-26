@@ -133,8 +133,12 @@ class OnlineLearner:
             self.training = True
         ok = False
         try:
-            self._run_cycle(games)
-            ok = True
+            result = self._run_cycle(games)
+            ok = result is not False
+            if result is False:
+                with self._lock:
+                    self.last_trains_at.append(time.time())
+                    del self.last_trains_at[:-8]
         except Exception as e:  # never let the server die on a bad cycle
             with self._lock:
                 self.last_cycle_error = str(e)
@@ -143,10 +147,13 @@ class OnlineLearner:
             with self._lock:
                 self.training = False
                 if ok:
-                    del self.buffer[:len(games)]
-                    self.new_games = max(0, self.new_games - len(games))
+                    consumed_ids = {id(g) for g in games}
+                    kept = [g for g in self.buffer if id(g) not in consumed_ids]
+                    removed = len(self.buffer) - len(kept)
+                    self.buffer[:] = kept
+                    self.new_games = max(0, self.new_games - removed)
 
-    def _run_cycle(self, games: list[dict]) -> None:
+    def _run_cycle(self, games: list[dict]) -> bool:
         base = copy.deepcopy(get_net())
         samples = self._annotate_games(base, games)
 
@@ -161,7 +168,7 @@ class OnlineLearner:
 
         samples = samples[:MAX_SAMPLES]
         if not samples:
-            return
+            return True
 
         # Hold out a validation slice and only promote if it doesn't worsen.
         if len(samples) >= 10:
@@ -182,7 +189,7 @@ class OnlineLearner:
                 self.last_cycle_error = (
                     f"candidate rejected (val loss {after:.4f} > {before:.4f})")
             print(f"[learner] rejected candidate: val loss {before:.4f} -> {after:.4f}")
-            return
+            return False
 
         self._save(candidate)
         with self._lock:
@@ -193,6 +200,7 @@ class OnlineLearner:
         extra = f", val {before:.4f} -> {after:.4f}" if before is not None else ""
         print(f"[learner] cycle {self.trains}: {len(train)} train samples, "
               f"loss {loss:.4f}{extra} -> saved {os.path.basename(MODEL_PATH)}")
+        return True
 
     def _annotate_games(self, net: torch.nn.Module,
                         games: list[dict]) -> list[tuple[torch.Tensor, np.ndarray, float]]:

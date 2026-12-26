@@ -11,6 +11,7 @@
   let epoch = 0;             // bumped on new game; in-flight AI replies go stale
   let name = loadName();
   let user = null;          // signed-in username (null = guest)
+  let csrf = "";            // per-session CSRF token from the server
 
   function loadName() {
     try { return localStorage.getItem("c4name") || ""; } catch { return ""; }
@@ -157,13 +158,19 @@
 
   // ---------------------------------------------------------------- api
   async function api(path, body) {
+    const headers = {};
+    if (body) {
+      headers["Content-Type"] = "application/json";
+      if (csrf) headers["X-CSRF-Token"] = csrf;
+    }
     const res = await fetch(path, {
       method: body ? "POST" : "GET",
-      headers: body ? { "Content-Type": "application/json" } : undefined,
+      headers: body ? headers : undefined,
       body: body ? JSON.stringify(body) : undefined,
     });
     let data;
     try { data = await res.json(); } catch { data = {}; }
+    if (data && typeof data.csrf === "string") csrf = data.csrf;
     if (!res.ok) {
       const err = new Error(data.error || res.statusText);
       err.conflict = !!data.conflict;
@@ -175,15 +182,16 @@
   async function onColumn(c) {
     if (busy || !state || !state.your_turn || gameOver()) return;
     if (!state.board.legal_moves.includes(c)) return;
-    busy = true;
     const myEpoch = epoch;
+    busy = true;
+    let completed = false;
     try {
       // 1) your piece drops now (fast — no waiting on the AI)
       const moved = await api("/api/move", { col: c, name });
       if (myEpoch !== epoch) return;      // a new game started; stale result
       state = moved;
-      render(true);                       // your piece falls; banner -> "AI is thinking…"
       if (state.ai_turn && !gameOver()) {
+        render(true);                     // your piece falls; banner -> "AI is thinking…"
         let replied = null;
         for (let attempt = 0; attempt < 2 && !replied; attempt++) {
           try {
@@ -196,12 +204,19 @@
         }
         if (myEpoch !== epoch) return;    // new game again; stale reply ignored
         state = replied;
-        render(true);                     // the AI's piece falls; banner -> "Your turn"
+      }
+      if (myEpoch === epoch) {
+        busy = false;
+        completed = true;
+        render(true);                     // the AI's piece falls; controls re-enabled
       }
     } catch (e) {
       if (myEpoch === epoch && !e.conflict) flashHint(e.message);
     } finally {
-      if (myEpoch === epoch) busy = false; // a new game reset busy itself
+      if (myEpoch === epoch && !completed) {
+        busy = false;
+        render(false);
+      }
     }
   }
 
@@ -217,27 +232,43 @@
   }
 
   async function newGame() {
+    epoch++;
+    const myEpoch = epoch;
     busy = true;
     try {
       const who = document.querySelector("#first button.on")?.dataset.first || "player";
       const diff = document.querySelector("#difficulty button.on")?.dataset.level || "medium";
-      state = await api("/api/reset", { first: who, difficulty: diff, name });
-      epoch++;                              // any in-flight AI reply is now stale
-      render(false);
+      const st = await api("/api/reset", { first: who, difficulty: diff, name });
+      if (myEpoch !== epoch) return;
+      state = st;
       if (!state.your_turn) flashHint("AI is moving…");
       loadLeaderboard();
-    } catch (e) { flashHint(e.message); }
-    finally { busy = false; }
+    } catch (e) {
+      if (myEpoch === epoch) flashHint(e.message);
+    } finally {
+      if (myEpoch === epoch) {
+        busy = false;
+        if (state) render(false);
+      }
+    }
   }
 
   async function undo() {
     if (busy || !state || gameOver() || state.ai_turn) return;
+    const myEpoch = epoch;
     busy = true;
     try {
-      state = await api("/api/undo", { name });
-      render(false);
-    } catch (e) { if (e.message !== "nothing to undo") flashHint(e.message); }
-    finally { busy = false; }
+      const st = await api("/api/undo", { name });
+      if (myEpoch !== epoch) return;
+      state = st;
+    } catch (e) {
+      if (myEpoch === epoch && e.message !== "nothing to undo") flashHint(e.message);
+    } finally {
+      if (myEpoch === epoch) {
+        busy = false;
+        render(false);
+      }
+    }
   }
 
   function flashHint(msg) { $("hint").textContent = msg; }
@@ -424,7 +455,8 @@
     state = s;
     render(false);
     if (s.ai_turn && !gameOver()) requestAiMove();  // a pending AI reply after a reload
-  }).catch((e) => flashHint(e.message));
-  loadLeaderboard();
-  loadHistory();
+  }).catch((e) => flashHint(e.message)).finally(() => {
+    loadLeaderboard();
+    loadHistory();
+  });
 })();

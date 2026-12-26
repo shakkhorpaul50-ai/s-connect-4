@@ -28,3 +28,5 @@ services:
         sync: false          # set in the dashboard: postgresql://...neon.tech/c4db?pool=true
       - key: PYTHONUNBUFFERED
         value: "1"
+      - key: C4_TRUST_PROXY
+        value: "1"

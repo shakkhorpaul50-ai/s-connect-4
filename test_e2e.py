@@ -15,21 +15,34 @@ from store import Database, SessionPool
 class Client:
     def __init__(self, base):
         self.base = base
+        self.csrf = ""
+        self.last_headers = {}
         jar = http.cookiejar.CookieJar()
         self.op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 
-    def call(self, path, body=None, code=200):
+    def call(self, path, body=None, code=200, send_csrf=True):
         data = json.dumps(body).encode() if body is not None else None
+        headers = {}
+        if data:
+            headers["Content-Type"] = "application/json"
+        if send_csrf:
+            token = self.csrf if send_csrf is True else send_csrf
+            if token:
+                headers["X-CSRF-Token"] = token
         req = urllib.request.Request(
             self.base + path, data=data,
             method="POST" if body is not None else "GET",
-            headers={"Content-Type": "application/json"} if data else {})
+            headers=headers)
         try:
             r = self.op.open(req)
             got, payload = r.status, json.loads(r.read())
+            self.last_headers = r.headers
         except urllib.error.HTTPError as e:
             got, payload = e.code, json.loads(e.read())
+            self.last_headers = e.headers
         assert got == code, f"{path}: got {got} expected {code}: {payload}"
+        if isinstance(payload, dict) and isinstance(payload.get("csrf"), str):
+            self.csrf = payload["csrf"]
         return payload
 
 
@@ -141,3 +154,42 @@ def test_bad_requests_and_session_isolation(base):
     s2 = c2.call("/api/state")
     assert len(s1["board"]["history"]) == 1
     assert s2["board"]["history"] == []
+
+
+def test_cookie_flags_and_csrf_enforcement(base):
+    c = Client(base)
+    c.call("/api/state")
+    cookie = c.last_headers.get("Set-Cookie", "")
+    assert "HttpOnly" in cookie and "SameSite=Lax" in cookie
+    assert "SameSite=None" not in cookie
+    c.call("/api/reset", {"first": "player", "difficulty": "easy"})
+    assert c.csrf
+    c.call("/api/move", {"col": 3}, 403, send_csrf=False)
+    c.call("/api/move", {"col": 3}, 403, send_csrf="wrong")
+    st = c.call("/api/move", {"col": 3})
+    assert st["ai_turn"]
+
+
+def test_malformed_types_do_not_crash(base):
+    c = Client(base)
+    st = c.call("/api/reset", {"first": [], "difficulty": [], "name": 123})
+    assert st["difficulty"] == "medium" and st["name"] == "anonymous"
+    st = c.call("/api/difficulty", {"level": []})
+    assert st["difficulty"] == "medium"
+    c.call("/api/register", {"username": 123, "password": "password123"}, 400)
+    c.call("/api/reset", {"difficulty": []})
+
+
+def test_anonymous_reads_do_not_create_sessions(base):
+    before = len(server_mod.sessions._sessions)
+    for path in ("/api/me", "/api/history"):
+        with urllib.request.urlopen(base + path) as r:
+            json.loads(r.read())
+    assert len(server_mod.sessions._sessions) == before
+
+
+def test_anonymous_move_does_not_create_session(base):
+    before = len(server_mod.sessions._sessions)
+    c = Client(base)
+    c.call("/api/move", {"col": 3}, 400)
+    assert len(server_mod.sessions._sessions) == before

@@ -71,6 +71,25 @@ def test_mcts_returns_legal_move_and_policy():
     assert np.all(pi >= 0)
 
 
+def test_heuristic_blocks_immediate_loss():
+    from connect4.train import _heuristic_col
+    b = Board()
+    for c in (1, 5, 2, 6, 3):
+        b.make_move(c)
+    assert b.to_move == P2
+    assert _heuristic_col(b, b.to_move) in (0, 4)
+
+
+def test_self_play_samples_from_policy():
+    from connect4.train import _play_game
+    net = ConnectFourNet().eval()
+    game = _play_game(net, mcts_depth=2, rng=np.random.default_rng(1))
+    assert game
+    for _, pi, outcome in game:
+        assert pi.shape == (7,) and abs(float(pi.sum()) - 1.0) < 1e-4
+        assert outcome in (-1, 0, 1)
+
+
 def test_mcts_with_root_noise_is_reproducible_with_rng():
     net = ConnectFourNet().eval()
     b = Board()
