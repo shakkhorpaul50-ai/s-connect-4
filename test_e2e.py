@@ -1,7 +1,7 @@
 """End-to-end test: register/login/logout, play a full game, learner pickup."""
-import json, time, urllib.request, http.cookiejar, secrets
+import json, time, urllib.request, http.cookiejar, secrets, os
 
-BASE = "http://127.0.0.1:8321"
+BASE = os.environ.get("C4_TEST_BASE", "http://127.0.0.1:8321")
 U = "tester" + secrets.token_hex(2)
 UWEAK = "weak" + secrets.token_hex(2)
 
@@ -60,6 +60,9 @@ while st["outcome"] is None:
     if st["your_turn"]:
         col = st["board"]["legal_moves"][-1]
         st = call(c3, "/api/move", {"col": col})
+        if st["outcome"] is None:        # player move didn't end the game
+            assert st["ai_turn"]         # the AI reply is not bundled in yet
+            st = call(c3, "/api/ai_move", {})
 moves = st["board"]["history"]
 print(f"game finished: {st['outcome']}, {len(moves)} moves")
 

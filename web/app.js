@@ -8,6 +8,7 @@
 
   let state = null;          // last state payload
   let busy = false;
+  let epoch = 0;             // bumped on new game; in-flight AI replies go stale
   let name = loadName();
   let user = null;          // signed-in username (null = guest)
 
@@ -174,12 +175,35 @@
     if (busy || !state || !state.your_turn || gameOver()) return;
     if (!state.board.legal_moves.includes(c)) return;
     busy = true;
+    const myEpoch = epoch;
     try {
-      state = await api("/api/move", { col: c, name });
+      // 1) your piece drops now (fast — no waiting on the AI)
+      const moved = await api("/api/move", { col: c, name });
+      if (myEpoch !== epoch) return;      // a new game started; stale result
+      state = moved;
+      render(true);                       // your piece falls; banner -> "AI is thinking…"
+      if (state.ai_turn && !gameOver()) {
+        const replied = await api("/api/ai_move", { name });
+        if (myEpoch !== epoch) return;    // new game again; stale reply ignored
+        state = replied;
+        render(true);                     // the AI's piece falls; banner -> "Your turn"
+      }
+    } catch (e) {
+      if (myEpoch === epoch && !e.conflict) flashHint(e.message);
+    } finally {
+      if (myEpoch === epoch) busy = false; // a new game reset busy itself
+    }
+  }
+
+  async function requestAiMove() {
+    const myEpoch = epoch;
+    try {
+      state = await api("/api/ai_move", { name });
+      if (myEpoch !== epoch) return;
       render(true);
     } catch (e) {
-      if (!e.conflict) flashHint(e.message);
-    } finally { busy = false; }
+      if (myEpoch === epoch && !e.conflict) flashHint(e.message);
+    }
   }
 
   async function newGame() {
@@ -188,6 +212,7 @@
       const who = document.querySelector("#first button.on")?.dataset.first || "player";
       const diff = document.querySelector("#difficulty button.on")?.dataset.level || "hard";
       state = await api("/api/reset", { first: who, difficulty: diff, name });
+      epoch++;                              // any in-flight AI reply is now stale
       render(false);
       if (!state.your_turn) flashHint("AI is moving…");
       loadLeaderboard();
@@ -196,7 +221,7 @@
   }
 
   async function undo() {
-    if (busy || !state || gameOver()) return;
+    if (busy || aiThinking || !state || gameOver()) return;
     busy = true;
     try {
       state = await api("/api/undo", { name });
@@ -378,7 +403,11 @@
 
   // boot
   buildBoard();
-  api("/api/state").then((s) => { state = s; render(false); }).catch((e) => flashHint(e.message));
+  api("/api/state").then((s) => {
+    state = s;
+    render(false);
+    if (s.ai_turn && !gameOver()) requestAiMove();  // a pending AI reply after a reload
+  }).catch((e) => flashHint(e.message));
   loadLeaderboard();
   loadHistory();
 })();

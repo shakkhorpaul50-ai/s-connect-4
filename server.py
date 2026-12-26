@@ -13,7 +13,8 @@ neural-network + MCTS engine:
     POST /api/login           -> {"username","password"} sign in
     POST /api/logout          -> sign out
     POST /api/reset           -> {"first","difficulty","name"} new game
-    POST /api/move            -> {"col"} player move; AI replies
+    POST /api/move            -> {"col"} player move only (returns at once)
+    POST /api/ai_move         -> the AI's reply to your last move
     POST /api/undo            -> undo player move + AI reply
     POST /api/difficulty      -> {"level"} thinking depth for the current game
     POST /api/name            -> {"name"} set display name (leaderboard)
@@ -166,7 +167,20 @@ class Handler(BaseHTTPRequestHandler):
             except (GameError, ValueError) as e:
                 self._write_json(400, {"error": str(e)})
                 return
-            self._maybe_record(s)
+            self._maybe_record(s)          # your move may have ended the game
+            self._write_json(200, s.state())
+
+        elif p == "/api/ai_move":
+            s, token, created = self._get_session(payload)
+            if created:
+                self._write_json(400, {"error": "call /api/reset first"})
+                return
+            try:
+                s.ai_move()
+            except GameError as e:
+                self._write_json(409, {"error": str(e)})
+                return
+            self._maybe_record(s)          # the AI's move may have ended the game
             self._write_json(200, s.state())
 
         elif p == "/api/undo":

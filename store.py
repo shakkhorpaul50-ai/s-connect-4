@@ -54,6 +54,7 @@ class GameSession:
         self.user: str | None = None      # signed-in account (None = guest)
         self.ai_last_ms = 0.0
         self.last_active = time.time()
+        self.ai_pending = False           # player moved, AI reply not yet played
         if self.ai_first:
             self._ai_plays()
 
@@ -75,12 +76,23 @@ class GameSession:
 
     # -- play -------------------------------------------------------------
     def player_move(self, col: int) -> None:
+        """Drop the player's piece. The AI does not move until ai_move()."""
         if self.board.done or self.outcome() is not None:
             raise GameError("game is over")
+        if self.board.to_move != self.you():
+            raise GameError("not your turn")
         self.board.make_move(col)
         self.undo_stack.append(col)
-        if self.outcome() is None:
-            self._ai_plays()
+        self.ai_pending = self.outcome() is None
+
+    def ai_move(self) -> None:
+        """Play the AI's reply to the player's last move (if any)."""
+        if self.board.done or self.outcome() is not None:
+            return
+        if not self.ai_pending:
+            raise GameError("AI is not waiting")
+        self._ai_plays()
+        self.ai_pending = False
 
     def undo(self) -> None:
         """Undo the player's last move and the AI's reply (2 plies)."""
@@ -91,6 +103,7 @@ class GameSession:
             if self.undo_stack:
                 self.undo_stack.pop()
         self.recorded = False  # outcome may change again if they keep playing
+        self.ai_pending = False
 
     # -- ai ----------------------------------------------------------------
     def _ai_plays(self):
