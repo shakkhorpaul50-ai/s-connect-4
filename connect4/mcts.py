@@ -47,19 +47,23 @@ def _eval_batch(net: ConnectFourNet, boards: list[Board],
     P(the to-move player of each board wins), in [0, 1].
     """
     x = torch.stack([encode_board(b) for b in boards]).to(device, non_blocking=True)
-    with torch.no_grad():
-        net.eval()
+    with torch.inference_mode():
         moves, values = net(x)
     return moves.cpu().numpy(), values.cpu().numpy()
 
 
 def run_mcts(net: ConnectFourNet, board: Board,
              num_simulations: int = 300, c_puct: float = 1.5,
-             device: torch.device | None = None) -> tuple[int, Node, float]:
+             device: torch.device | None = None,
+             root_noise: bool = False, dirichlet_alpha: float = 0.3,
+             noise_eps: float = 0.25,
+             rng: np.random.Generator | None = None
+             ) -> tuple[int, Node, float]:
     """Plan from `board`.
 
     Returns (best_column, root_node, elapsed_seconds). The root node is
     returned so callers can derive a visit-count policy for training data.
+    `root_noise` mixes Dirichlet noise into the root priors (self-play only).
     """
     if board.done:
         raise ValueError("cannot plan from a finished game")
@@ -67,6 +71,10 @@ def run_mcts(net: ConnectFourNet, board: Board,
     if not legal:
         raise ValueError("no legal moves available")
     device = device or torch.device("cpu")
+    noise = None
+    if root_noise:
+        noise = (dirichlet_alpha, noise_eps,
+                 rng if rng is not None else np.random.default_rng())
 
     root = Node(board)
     t0 = time.perf_counter()
@@ -92,7 +100,8 @@ def run_mcts(net: ConnectFourNet, board: Board,
         else:
             move_logits, values = _eval_batch(net, [b], device)
             v = float(values[0])
-            _expand(node, b, move_logits[0], v)
+            _expand(node, b, move_logits[0], v,
+                    noise=noise if node is root else None)
             _backprop(node, v)
 
     elapsed = time.perf_counter() - t0
@@ -102,7 +111,8 @@ def run_mcts(net: ConnectFourNet, board: Board,
     return best_col, root, elapsed
 
 
-def _expand(node: Node, b: Board, move_logits: np.ndarray, value: float):
+def _expand(node: Node, b: Board, move_logits: np.ndarray, value: float,
+            noise: tuple[float, float, np.random.Generator] | None = None):
     """Create one child per legal move of `b`, storing network-prior p."""
     legal = b.legal_moves()
     if not legal:
@@ -113,14 +123,17 @@ def _expand(node: Node, b: Board, move_logits: np.ndarray, value: float):
     z = e.sum() or 1e-9
     pmap = {legal[i]: float(e[i] / z) for i in range(len(legal))}
 
+    if noise is not None and node.parent is None and node.n == 0:
+        alpha, eps, gen = noise
+        g = gen.dirichlet(np.full(len(legal), alpha))
+        for i, col in enumerate(legal):
+            pmap[col] = (1.0 - eps) * pmap[col] + eps * float(g[i])
+
     # value is from b.to_move's view; every child has the opposite mover,
     # so the child's own-perspective value is (1 - value).
     child_q = 1.0 - value
     for col in legal:
-        nb = Board(b.rows, b.cols)
-        nb.state = b.state.copy()
-        nb.to_move = b.to_move
-        nb.history = list(b.history)
+        nb = b.copy()
         nb.make_move(col)
         node.children[col] = Node(nb, p=pmap[col], parent=node)
         node.children[col].q = child_q

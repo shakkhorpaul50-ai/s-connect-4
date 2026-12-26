@@ -49,7 +49,7 @@
           <label for="username">Sign in</label>
           <input type="text" id="username" maxlength="32" placeholder="username" autocomplete="username"
                  autocapitalize="none" spellcheck="false">
-          <input type="password" id="password" minlength="4" placeholder="password" autocomplete="current-password">
+          <input type="password" id="password" minlength="8" placeholder="password" autocomplete="current-password">
           <div class="actions auth-actions">
             <button class="btn primary" id="signIn">Sign in</button>
             <button class="btn" id="register">Create account</button>
@@ -70,17 +70,18 @@
           <input type="text" id="playerName" maxlength="32" placeholder="anonymous" autocomplete="off">
         </div>
         <div class="field">
-          <label for="difficulty">Difficulty</label>
-          <div class="seg" id="difficulty">
-            <button data-level="easy">Easy</button>
-            <button data-level="medium" class="on">Medium</button>
-            <button data-level="hard">Hard</button>
+          <label>Difficulty</label>
+          <div class="seg" id="difficulty" role="group" aria-label="Difficulty">
+            <button type="button" data-level="easy" aria-pressed="false">Easy</button>
+            <button type="button" data-level="medium" class="on" aria-pressed="true">Medium</button>
+            <button type="button" data-level="hard" aria-pressed="false">Hard</button>
           </div>
+        </div>
         <div class="field">
-          <label for="first">First move</label>
-          <div class="seg" id="first">
-            <button data-first="player" class="on">You</button>
-            <button data-first="ai">AI</button>
+          <label>First move</label>
+          <div class="seg" id="first" role="group" aria-label="First move">
+            <button type="button" data-first="player" class="on" aria-pressed="true">You</button>
+            <button type="button" data-first="ai" aria-pressed="false">AI</button>
           </div>
         </div>
       </div>

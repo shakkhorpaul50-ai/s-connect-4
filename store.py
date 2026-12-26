@@ -1,20 +1,23 @@
 """Multi-user game sessions, user accounts, and persistence.
 
 Game sessions are in-memory (keyed by an opaque token in a cookie or the
-`session` query param), so any number of browsers can play at once.
+`session` query param), so any number of browsers can play at once.  Each
+session carries its own re-entrant lock so concurrent requests for the same
+player (double clicks, retries, two tabs) cannot corrupt the game.
 
 User accounts (username + password) live in the database when one is
-available; passwords are PBKDF2-HMAC-SHA256 hashed with a per-user salt.
-Without a database, accounts fall back to an in-memory store (lost on
-restart).
+available; passwords are PBKDF2-HMAC-SHA256 hashed with a per-user salt
+(600k iterations; legacy 10k hashes still verify). Without a database,
+accounts fall back to an in-memory store (lost on restart).
 
 Persistence is pluggable:
   * Postgres (Neon)  — used when DATABASE_URL is set (production / Render)
   * SQLite file     — local development, zero dependencies
+    (path override: C4_DB_PATH env var, or Database(sqlite_path=...))
 
-A broken or unreachable database never takes the app down: Postgres
-falls back to SQLite at boot, and pg connections are retried lazily when
-Neon's pooler drops idle connections after a free-tier sleep.
+Signed-in accounts are recorded under their username; guests are recorded
+under a "guest:<name>" key that is never shown on the leaderboard and never
+collides with an account name.
 """
 from __future__ import annotations
 
@@ -36,17 +39,25 @@ from model import get_net
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
 DEPTHS = {"easy": 40, "medium": 160, "hard": 600}
+MIN_PASSWORD = 8
+PBKDF2_ITERATIONS = 600_000
+LEGACY_ITERATIONS = 10_000
+GUEST_PREFIX = "guest:"
 
 
 # ---------------------------------------------------------------- session
 
 class GameSession:
-    """One player's active game against the AI."""
+    """One player's active game against the AI (thread-safe via RLock)."""
 
     def __init__(self, first: str = "player", difficulty: str = "medium", name: str = ""):
+        self.lock = threading.RLock()
         self.board = Board()
         self.ai_first = (first == "ai")
-        self.difficulty = difficulty if difficulty in DEPTHS else "hard"
+        self.difficulty = difficulty if difficulty in DEPTHS else "medium"
+        # The difficulty the game started at; recorded with the game so a
+        # mid-game switch doesn't relabel the whole game.
+        self.game_difficulty = self.difficulty
         self.name = (name or "").strip()[:32] or "anonymous"
         self.started = time.time()
         self.undo_stack: list[int] = []
@@ -65,45 +76,58 @@ class GameSession:
     def ai(self) -> int:
         return P1 if self.ai_first else P2
 
+    def storage_key(self) -> str:
+        """Key used in the DB: the account name, or a guest-namespaced name."""
+        return self.user if self.user else GUEST_PREFIX + self.name
+
     def outcome(self) -> str | None:
         """'you' | 'ai' | 'draw' once the game is over, else None."""
-        w = self.board.winner
-        if w is not None:
-            return "you" if w == self.you() else "ai"
-        if not self.board.legal_moves():
-            return "draw"
-        return None
+        with self.lock:
+            w = self.board.winner
+            if w is not None:
+                return "you" if w == self.you() else "ai"
+            if not self.board.legal_moves():
+                return "draw"
+            return None
 
     # -- play -------------------------------------------------------------
     def player_move(self, col: int) -> None:
         """Drop the player's piece. The AI does not move until ai_move()."""
-        if self.board.done or self.outcome() is not None:
-            raise GameError("game is over")
-        if self.board.to_move != self.you():
-            raise GameError("not your turn")
-        self.board.make_move(col)
-        self.undo_stack.append(col)
-        self.ai_pending = self.outcome() is None
+        with self.lock:
+            if self.board.done or self.outcome() is not None:
+                raise GameError("game is over")
+            if self.board.to_move != self.you():
+                raise GameError("not your turn")
+            self.board.make_move(col)
+            self.undo_stack.append(col)
+            self.ai_pending = self.outcome() is None
+            self.last_active = time.time()
 
     def ai_move(self) -> None:
         """Play the AI's reply to the player's last move (if any)."""
-        if self.board.done or self.outcome() is not None:
-            return
-        if not self.ai_pending:
-            raise GameError("AI is not waiting")
-        self._ai_plays()
-        self.ai_pending = False
+        with self.lock:
+            if self.board.done or self.outcome() is not None:
+                return
+            if not self.ai_pending:
+                raise GameError("AI is not waiting")
+            self._ai_plays()
+            self.ai_pending = False
+            self.last_active = time.time()
 
     def undo(self) -> None:
         """Undo the player's last move and the AI's reply (2 plies)."""
-        if len(self.board.history) < 2:
-            raise GameError("nothing to undo")
-        for _ in range(2):
-            self.board.undo()
-            if self.undo_stack:
-                self.undo_stack.pop()
-        self.recorded = False  # outcome may change again if they keep playing
-        self.ai_pending = False
+        with self.lock:
+            if self.ai_pending:
+                raise GameError("wait for the AI's reply before undoing")
+            if self.outcome() is not None:
+                raise GameError("game is over")
+            if len(self.board.history) < 2:
+                raise GameError("nothing to undo")
+            for _ in range(2):
+                self.board.undo()
+                if self.undo_stack:
+                    self.undo_stack.pop()
+            self.last_active = time.time()
 
     # -- ai ----------------------------------------------------------------
     def _ai_plays(self):
@@ -116,27 +140,33 @@ class GameSession:
         self.ai_last_ms = (time.perf_counter() - t0) * 1000
 
     def state(self) -> dict:
-        b = self.board
-        return {
-            "board": b.to_json(),
-            "you": self.you(),
-            "ai": self.ai(),
-            "your_turn": (b.to_move == self.you()) and self.outcome() is None,
-            "ai_turn": self.outcome() is None and b.to_move != self.you(),
-            "outcome": self.outcome(),
-            "winning_line": b.winning_line(),
-            "history": list(b.history),
-            "difficulty": self.difficulty,
-            "ai_last_ms": self.ai_last_ms,
-            "name": self.name,
-            "user": self.user,
-        }
+        with self.lock:
+            b = self.board
+            out = self.outcome()
+            return {
+                "board": b.to_json(),
+                "you": self.you(),
+                "ai": self.ai(),
+                "your_turn": (b.to_move == self.you()) and out is None,
+                "ai_turn": out is None and b.to_move != self.you(),
+                "outcome": out,
+                "winning_line": b.winning_line(),
+                "history": list(b.history),
+                "difficulty": self.difficulty,
+                "ai_last_ms": self.ai_last_ms,
+                "name": self.name,
+                "user": self.user,
+            }
 
 
 # ---------------------------------------------------------------- sessions
 
 class SessionPool:
-    """In-memory session store with LRU-ish eviction (bounded)."""
+    """In-memory session store with LRU-ish eviction (bounded).
+
+    GameSession objects are constructed OUTSIDE the pool lock: an AI-first
+    game runs MCTS in its constructor and must not stall every other user.
+    """
 
     def __init__(self, max_sessions: int = 400):
         self._sessions: dict[str, GameSession] = {}
@@ -144,30 +174,66 @@ class SessionPool:
         self.max = max_sessions
         self.lock = threading.Lock()
 
-    def get_or_create(self, token: str | None,
-                      defaults: dict | None = None) -> tuple[GameSession, str, bool]:
-        """Returns (session, token, created_new)."""
+    def get(self, token: str | None) -> GameSession | None:
+        if not token:
+            return None
         with self.lock:
-            if token and token in self._sessions:
-                s = self._sessions[token]
-                self._touch(token)
-                return s, token, False
-            token = uuid.uuid4().hex
-            s = GameSession(**(defaults or {}))
-            self._sessions[token] = s
+            return self._sessions.get(token)
+
+    def add(self, token: str, session: GameSession) -> None:
+        with self.lock:
+            self._sessions[token] = session
+            if token in self._order:
+                self._order.remove(token)
             self._order.append(token)
-            self._touch(token)
             while len(self._sessions) > self.max:
                 old = self._order.pop(0)
                 self._sessions.pop(old, None)
-            return s, token, True
+
+    def remove(self, token: str | None) -> None:
+        if not token:
+            return
+        with self.lock:
+            if token in self._sessions:
+                self._sessions.pop(token, None)
+                if token in self._order:
+                    self._order.remove(token)
+
+    def rotate(self, token: str | None) -> str | None:
+        """Re-key an existing session under a fresh token (login/logout)."""
+        if not token:
+            return token
+        with self.lock:
+            if token not in self._sessions:
+                return token
+            new_token = secrets.token_hex(16)
+            s = self._sessions.pop(token)
+            self._order.remove(token)
+            self._sessions[new_token] = s
+            self._order.append(new_token)
+            return new_token
+
+    def get_or_create(self, token: str | None,
+                      defaults: dict | None = None) -> tuple[GameSession, str, bool]:
+        """Returns (session, token, created_new)."""
+        if token:
+            with self.lock:
+                if token in self._sessions:
+                    self._touch(token)
+                    return self._sessions[token], token, False
+        s = GameSession(**(defaults or {}))   # runs MCTS outside the lock
+        new_token = uuid.uuid4().hex
+        self.add(new_token, s)
+        return s, new_token, True
 
     def touch(self, token: str):
         with self.lock:
-            self._touch(token)
+            if token in self._sessions:
+                self._touch(token)
 
     def _touch(self, token: str):
-        self._order.remove(token)
+        if token in self._order:
+            self._order.remove(token)
         self._order.append(token)
 
 
@@ -180,9 +246,13 @@ class Database:
     silently no-ops (and logs once) so a DB outage can't break playability.
     """
 
-    def __init__(self, url: str | None = None):
+    def __init__(self, url: str | None = None, sqlite_path: str | None = None):
         self.kind = "none"
         self.conn = None
+        self._url = url
+        self._sqlite_path = (sqlite_path
+                             or os.environ.get("C4_DB_PATH", "").strip()
+                             or os.path.join(ROOT, "c4.db"))
         self._lock = threading.Lock()
         self._broken = False
         self._mem_users: dict[str, str] = {}   # user_id -> "salt:hash" (no-DB fallback)
@@ -191,7 +261,7 @@ class Database:
             # Try Postgres first, then fall back to SQLite.
             pg_ok = self._connect_pg_retry(url)
             if not pg_ok:
-                print(f"[db] falling back to SQLite after PG connect failed")
+                print("[db] falling back to SQLite after PG connect failed")
                 url = None  # force sqlite path below
         if not url:
             self.kind = "sqlite"
@@ -202,14 +272,12 @@ class Database:
 
     # -- setup ------------------------------------------------------------
     def _connect_pg_retry(self, url: str, retries: int = 3, delay: float = 1.0):
-        """Attempt to connect to Postgres with a simple retry loop.
-
-        The free-tier Neon pooler can drop idle connections after a
-        period of inactivity.  If the first attempt fails we retry
-        ``retries`` times, backing off ``delay`` seconds each time, and
-        fall back to SQLite if we still have no connection.
-        """
-        import psycopg
+        """Attempt to connect to Postgres with a simple retry loop."""
+        try:
+            import psycopg  # noqa: F401
+        except Exception as e:
+            print(f"[db:postgres] driver unavailable: {e}")
+            return False
 
         for i in range(retries):
             try:
@@ -228,20 +296,16 @@ class Database:
 
         kwargs = {"prepare_threshold": None} if "neon.tech" in url else {}
         self.conn = psycopg.connect(url, **kwargs, autocommit=True)
+        self._url = url
         self._init_schema_pg()
 
     def _connect_sqlite(self):
-        path = os.path.join(ROOT, "c4.db")
-        self.conn = sqlite3.connect(path, check_same_thread=False)
+        self.conn = sqlite3.connect(self._sqlite_path, check_same_thread=False)
         self._init_schema_sqlite()
 
     # -- (re)connect / keep alive ---------------------------------------
     def _reconnect_pg(self) -> bool:
-        """Re-establish a Postgres connection (Neon pooler drops idle
-        connections on the free tier). Called from _safe on error.
-        Returns True if a fresh connection was obtained."""
-        import psycopg
-
+        """Re-establish the Postgres connection (Neon drops idle ones)."""
         try:
             if self.conn is not None:
                 try:
@@ -252,9 +316,7 @@ class Database:
             pass
 
         try:
-            url = os.environ.get("DATABASE_URL", "")
-            if url.startswith("postgresql://"):
-                url = url.replace("postgresql://", "postgres://", 1)
+            url = self._url
             if not url:
                 return False
             self._connect_pg(url)
@@ -341,13 +403,7 @@ class Database:
 
     # -- safe wrapper -----------------------------------------------------
     def _safe(self, fn):
-        """Run a DB operation, auto-reconnecting once on failure.
-
-        On the first error we try to reconnect (Neon's free-tier pooler
-        drops idle connections after a sleep; SQLite is rarely an issue).
-        If the reconnect fails we mark the DB broken and let the game
-        keep running — persistence just no-ops.
-        """
+        """Run a DB operation, auto-reconnecting once on failure."""
         if self.conn is None or self._broken:
             return
         with self._lock:
@@ -376,21 +432,28 @@ class Database:
         return s[:32]
 
     def _hash_password(self, password: str, salt: bytes) -> str:
-        """Return a PBKDF2-hashed password string (base64-encoded)."""
+        """Return a PBKDF2 hash string: pbkdf2_sha256$iters$salt_hex$hash_hex."""
         dk = hashlib.pbkdf2_hmac(
-            "sha256", password.encode("utf-8"), salt, 10_000, dklen=32
+            "sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS, dklen=32
         )
-        # Store as: salt_hex:hash_hex
-        return f"{salt.hex()}:{dk.hex()}"
+        return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${dk.hex()}"
 
     def _verify_password(self, password: str, stored: str) -> bool:
-        """Check a password against a previously stored hash."""
+        """Check a password against a stored hash (new or legacy format)."""
         try:
-            salt_hex, hash_hex = stored.split(":", 1)
-            salt = bytes.fromhex(salt_hex)
-            dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 10_000, dklen=32)
-            expected = dk.hex()
-            return hmac.compare_digest(expected, hash_hex)
+            parts = stored.split("$")
+            if len(parts) == 4 and parts[0] == "pbkdf2_sha256":
+                iters = int(parts[1])
+                salt = bytes.fromhex(parts[2])
+                expected = parts[3]
+            else:  # legacy "salt_hex:hash_hex" at 10k iterations
+                salt_hex, expected = stored.split(":", 1)
+                salt = bytes.fromhex(salt_hex)
+                iters = LEGACY_ITERATIONS
+            dk = hashlib.pbkdf2_hmac(
+                "sha256", password.encode("utf-8"), salt, iters, dklen=32
+            )
+            return hmac.compare_digest(dk.hex(), expected)
         except Exception:
             return False
 
@@ -399,15 +462,18 @@ class Database:
         or the input is invalid. Falls back to an in-memory store when the
         database is unavailable, so login still works (lost on restart)."""
         user_id = self._sanitize_username(user_id)
-        if not user_id or not password or len(password) < 4 or len(user_id) > 32:
+        if not user_id or not password or len(password) < MIN_PASSWORD or len(user_id) > 32:
             return False
+
+        # Hash outside the DB lock (600k PBKDF2 iterations are not instant).
+        pw_hash = self._hash_password(password, secrets.token_bytes(16))
 
         # If the DB is broken, use the in-memory fallback.
         if self.conn is None or self._broken:
             with self._lock:
                 if user_id in self._mem_users:
                     return False
-                self._mem_users[user_id] = self._hash_password(password, secrets.token_bytes(16))
+                self._mem_users[user_id] = pw_hash
             print("[db] create_user in-memory fallback (no live DB)")
             return True
 
@@ -419,12 +485,12 @@ class Database:
                 cur = self.conn.execute(
                     "INSERT INTO users (user_id, password_hash) VALUES (%s, %s) "
                     "ON CONFLICT (user_id) DO NOTHING",
-                    (user_id, self._hash_password(password, secrets.token_bytes(16))),
+                    (user_id, pw_hash),
                 )
             else:
                 cur = self.conn.execute(
                     "INSERT OR IGNORE INTO users (user_id, password_hash) VALUES (?, ?)",
-                    (user_id, self._hash_password(password, secrets.token_bytes(16))),
+                    (user_id, pw_hash),
                 )
             inserted = getattr(cur, "rowcount", -1) == 1
 
@@ -493,31 +559,38 @@ class Database:
     def record_game(self, user: str, result: str, difficulty: str,
                     moves: list[int], duration_ms: int) -> None:
         col = "wins" if result == "you" else "losses" if result == "ai" else "draws"
+        moves_json = json.dumps(moves)
 
         def fn():
             if self.kind == "postgres":
-                self.conn.execute(
-                    "INSERT INTO games (user_id, result, difficulty, moves, duration_ms) "
-                    "VALUES (%s, %s, %s, %s, %s)",
-                    (user, result, difficulty, json.dumps(moves), duration_ms))
-                self.conn.execute(
-                    f"""
-                    INSERT INTO scores (user_id, {col}) VALUES (%s, 1)
-                    ON CONFLICT (user_id) DO UPDATE SET
-                      {col} = scores.{col} + 1, updated_at = now()
-                    """, (user,))
+                # One transaction so games and scores never diverge.
+                with self.conn.transaction():
+                    self.conn.execute(
+                        "INSERT INTO games (user_id, result, difficulty, moves, duration_ms) "
+                        "VALUES (%s, %s, %s, %s, %s)",
+                        (user, result, difficulty, moves_json, duration_ms))
+                    self.conn.execute(
+                        f"""
+                        INSERT INTO scores (user_id, {col}) VALUES (%s, 1)
+                        ON CONFLICT (user_id) DO UPDATE SET
+                          {col} = scores.{col} + 1, updated_at = now()
+                        """, (user,))
             else:
-                self.conn.execute(
-                    "INSERT INTO games (user_id, result, difficulty, moves, duration_ms) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (user, result, difficulty, json.dumps(moves), duration_ms))
-                self.conn.execute(
-                    f"""
-                    INSERT INTO scores (user_id, {col}) VALUES (?, 1)
-                    ON CONFLICT (user_id) DO UPDATE SET
-                      {col} = scores.{col} + 1, updated_at = datetime('now')
-                    """, (user,))
-                self.conn.commit()
+                try:
+                    self.conn.execute(
+                        "INSERT INTO games (user_id, result, difficulty, moves, duration_ms) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (user, result, difficulty, moves_json, duration_ms))
+                    self.conn.execute(
+                        f"""
+                        INSERT INTO scores (user_id, {col}) VALUES (?, 1)
+                        ON CONFLICT (user_id) DO UPDATE SET
+                          {col} = scores.{col} + 1, updated_at = datetime('now')
+                        """, (user,))
+                    self.conn.commit()
+                except Exception:
+                    self.conn.rollback()
+                    raise
         self._safe(fn)
 
     def leaderboard(self, limit: int = 15) -> list[dict]:
@@ -525,14 +598,13 @@ class Database:
 
         def fn():
             nonlocal rows
-            q = ("SELECT user_id, wins, losses, draws, "
-                 "(wins+losses+draws) AS total FROM scores "
-                 "ORDER BY wins DESC, total DESC LIMIT ?"
-                 if self.kind == "sqlite" else
-                 "SELECT user_id, wins, losses, draws, "
-                 "(wins+losses+draws) AS total FROM scores "
-                 "ORDER BY wins DESC, total DESC LIMIT %s")
-            cur = self.conn.execute(q, (limit,) if self.kind == "sqlite" else (limit,))
+            # Guests are stored under "guest:<name>" and never ranked.
+            base = ("SELECT user_id, wins, losses, draws, "
+                    "(wins+losses+draws) AS total FROM scores "
+                    "WHERE substr(user_id, 1, 6) <> 'guest:' "
+                    "ORDER BY wins DESC, total DESC LIMIT ")
+            q = base + ("?" if self.kind == "sqlite" else "%s")
+            cur = self.conn.execute(q, (limit,))
             rows = [dict(zip(["user_id", "wins", "losses", "draws", "total"], r))
                     for r in cur.fetchall()]
         self._safe(fn)

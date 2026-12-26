@@ -14,23 +14,43 @@ MODEL_PATH = os.path.join(ROOT, "connect4", "model.pt")
 
 _lock = threading.Lock()
 _net: ConnectFourNet | None = None
-_mtime: float = -1.0
+_stamp: tuple[int, int] | None = None   # (mtime_ns, size) of loaded file
+
+
+def _file_stamp():
+    try:
+        st = os.stat(MODEL_PATH)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
 
 
 def get_net() -> ConnectFourNet:
-    """Return the current network, reloading the checkpoint if it changed."""
-    global _net, _mtime
+    """Return the current network, reloading the checkpoint if it changed.
+
+    A corrupt/incompatible checkpoint never takes the server down: the
+    previous network (or a fresh untrained one) is kept and the load error
+    is logged once per file change.
+    """
+    global _net, _stamp
+    stamp = _file_stamp()
     with _lock:
-        mtime = os.path.getmtime(MODEL_PATH) if os.path.exists(MODEL_PATH) else -1.0
-        if _net is None or mtime != _mtime:
-            if mtime > 0:
+        if _net is not None and stamp == _stamp:
+            return _net
+        if stamp is None:
+            n = ConnectFourNet()
+            if _stamp is not None:
+                print("[model] checkpoint missing; using untrained network")
+        else:
+            try:
                 state = torch.load(MODEL_PATH, map_location="cpu", weights_only=True)
                 n = ConnectFourNet()
                 n.load_state_dict(state)
-            else:
-                n = ConnectFourNet()
-            n.eval()
-            _net, _mtime = n, mtime
+            except Exception as e:
+                print(f"[model] failed to load checkpoint: {e}")
+                n = _net if _net is not None else ConnectFourNet()
+        n.eval()
+        _net, _stamp = n, stamp
     return _net
 
 

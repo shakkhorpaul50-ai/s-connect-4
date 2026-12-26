@@ -95,8 +95,9 @@
     boardEl.classList.toggle("disabled", !canPlay);
     renderStatus();
     const finished = gameOver();
-    $("undo").disabled = busy || finished || state.board.history.length < 2;
-    if (finished) loadHistory();
+    const totalMoves = state.board.history.length || 0;
+    $("undo").disabled = busy || finished || state.ai_turn || totalMoves < 2;
+    if (finished) { loadHistory(); loadLeaderboard(); }
   }
 
   function gameOver() {
@@ -183,7 +184,16 @@
       state = moved;
       render(true);                       // your piece falls; banner -> "AI is thinking…"
       if (state.ai_turn && !gameOver()) {
-        const replied = await api("/api/ai_move", { name });
+        let replied = null;
+        for (let attempt = 0; attempt < 2 && !replied; attempt++) {
+          try {
+            replied = await api("/api/ai_move", { name });
+          } catch (e) {
+            if (e.conflict) throw e;
+            if (attempt === 0) await new Promise((r) => setTimeout(r, 800));
+            else throw e;
+          }
+        }
         if (myEpoch !== epoch) return;    // new game again; stale reply ignored
         state = replied;
         render(true);                     // the AI's piece falls; banner -> "Your turn"
@@ -221,7 +231,7 @@
   }
 
   async function undo() {
-    if (busy || aiThinking || !state || gameOver()) return;
+    if (busy || !state || gameOver() || state.ai_turn) return;
     busy = true;
     try {
       state = await api("/api/undo", { name });
@@ -280,6 +290,7 @@
   async function doLogout() {
     try { await api("/api/logout", {}); } catch { /* ignore */ }
     applyUser(null);
+    api("/api/name", { name }).catch(() => {});
   }
 
   // --------------------------------------------------------------- misc
@@ -344,25 +355,31 @@
     playerName();
     api("/api/name", { name }).then(loadLeaderboard).catch(() => {});
   });
-  document.querySelectorAll("#difficulty button").forEach((b) => {
-    b.addEventListener("click", () => {
-      document.querySelectorAll("#difficulty button")
-        .forEach((x) => x.classList.toggle("on", x === b));
-      api("/api/difficulty", { level: b.dataset.level, name })
-        .then((r) => flashHint("Now thinking at " + r.difficulty + "."))
-        .catch(() => {});
+  function wireSeg(id, attr) {
+    document.querySelectorAll(`#${id} button`).forEach((b) => {
+      b.addEventListener("click", () => {
+        if (busy) return;
+        document.querySelectorAll(`#${id} button`).forEach((x) => {
+          const on = x === b;
+          x.classList.toggle("on", on);
+          x.setAttribute("aria-pressed", on ? "true" : "false");
+        });
+        if (attr === "difficulty") {
+          api("/api/difficulty", { level: b.dataset.level, name })
+            .then((r) => flashHint("Now thinking at " + r.difficulty + "."))
+            .catch(() => {});
+        }
+      });
     });
-  });
-  document.querySelectorAll("#first button").forEach((b) => {
-    b.addEventListener("click", () => {
-      document.querySelectorAll("#first button")
-        .forEach((x) => x.classList.toggle("on", x === b));
-    });
-  });
+  }
+  wireSeg("difficulty", "difficulty");
+  wireSeg("first", "first");
   $("newGame").addEventListener("click", newGame);
   $("undo").addEventListener("click", undo);
   window.addEventListener("keydown", (e) => {
-    if (e.target === $("playerName")) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const t = e.target;
+    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
     if (e.key >= "1" && e.key <= "7") onColumn(Number(e.key) - 1);
   });
 

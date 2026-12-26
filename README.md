@@ -8,20 +8,36 @@ An end-to-end Connect Four project:
 * **Web app** — a polished, playable game in the browser where you play
   against the model. Difficulty (MCTS depth) is selectable.
 
-No dependencies beyond `numpy` + `torch` and the standard library.
+Runtime deps are `numpy` + CPU-only `torch` (plus `psycopg` when using
+Postgres), see `requirements.txt`. Install with:
+
+```powershell
+pip install -r requirements.txt
+pip install -r requirements-dev.txt   # pytest, for running the tests
+```
 
 ## Layout
 
 ```
 connect4/
-  game.py     engine: Board, moves, win detection, gravity checks
-  net.py      neural network + board encoding
-  mcts.py     MCTS planner (the "AI brain")
-  train.py    self-play trainer + CLI
-  model.pt    trained checkpoint (created by the trainer)
-web/          index.html / app.js / style.css  (the UI)
-server.py     stdlib HTTP server: serves web/ and exposes a JSON API
-test_connect4.py
+  game.py      engine: Board, moves, win detection, gravity checks
+  net.py       neural network + board encoding
+  mcts.py      MCTS planner (the "AI brain")
+  train.py     self-play trainer + CLI (mirror augmentation, root noise)
+  evaluate.py  head-to-head agent benchmark (MCTS / greedy / heuristic / random)
+  model.pt     trained checkpoint (committed so a deploy starts strong)
+web/           index.html / app.js / style.css  (the UI)
+server.py      stdlib HTTP server: serves web/ and exposes a JSON API
+store.py       sessions, accounts (PBKDF2), SQLite/Postgres persistence
+learner.py     online learner (validation-gated fine-tuning)
+model.py       checkpoint loader with hot-reload
+tests          test_*.py (pytest)
+```
+
+## 0. Test
+
+```powershell
+pytest -q
 ```
 
 ## 1. Train the model
@@ -51,13 +67,18 @@ better model and see it pick up without restarting.
 
 ## 3. Multi-user + persistence
 
-The app is now **multi-user** — each browser gets its own game via a
-`c4` cookie, so many players can play at the same time. Each player sets a
-name; finished games are recorded and a **leaderboard** (wins) and
-**recent-games** list are shown in the sidebar.
+The app is **multi-user** — each browser gets its own game via an HttpOnly
+`c4` cookie, so many players can play at the same time. Each session has its
+own lock, so double-clicks or two tabs can't corrupt a game; login/logout
+rotate the cookie token. Finished games are recorded under the account
+username (guests are stored under a non-ranked `guest:<name>` key) and a
+**leaderboard** (accounts by wins) and **recent-games** list are shown in the
+sidebar. Passwords are PBKDF2-HMAC-SHA256 (600k iterations) and login/register
+are rate-limited per IP.
 
 * **No database configured** → games live in memory (per session) and a
-  local `c4.db` (SQLite) records them. Fully self-contained.
+  local `c4.db` (SQLite) records them. Fully self-contained (`C4_DB_PATH`
+  overrides the SQLite path).
 * **`DATABASE_URL` set** (Postgres / Neon) → that database is used instead
   of SQLite. Tables are created automatically on first boot.
 
@@ -73,20 +94,25 @@ Neon setup:
 1. `git init && git add -A && git commit` → push to a fresh GitHub repo
    (`model.pt` is committed, so the deployed app uses the trained model).
 2. In Render: **New → Blueprint** and pick the repo. `render.yaml` creates
-   the web service automatically (CPU torch wheel, `python server.py`).
-3. Add the `DATABASE_URL` env var = your Neon **pooled** connection string.
+   the web service automatically (free plan, CPU torch build step,
+   `python server.py`).
+3. Set the `DATABASE_URL` env var = your Neon **pooled** connection string
+   (the blueprint prompts for it; `sync: false`).
 4. Render injects `PORT`; the app binds `0.0.0.0:$PORT`.
 
 > Free-tier Render instances sleep after ~15 min idle, so the first move
 > after a sleep takes 20–60 s while Python + torch boot. A paid instance
-> stays warm.
+> stays warm. Render's disk is ephemeral, so online-learner weight updates
+> are lost on redeploy/restart (the committed `model.pt` is the baseline).
 
 ## 5. Play
 
 Click a column (or press keys **1–7**) to drop your piece. The AI replies.
-* **Difficulty** changes how deep the AI thinks (Easy / Medium / Hard).
+* **Difficulty** changes how deep the AI thinks (Easy / Medium / Hard); the
+  difficulty a game started at is what gets recorded for it.
 * **First move** lets you start or let the AI open.
-* **Undo** takes back your last move + the AI's reply.
+* **Undo** takes back your last move + the AI's reply (disabled while the
+  AI is thinking and after the game ends).
 
 ## How the AI works
 
@@ -98,16 +124,30 @@ Click a column (or press keys **1–7**) to drop your piece. The AI replies.
 3. **MCTS** — a fixed number of playouts. Each playout descends with PUCT
    (mean Q + prior bonus), the network evaluates the leaf, the result is
    backpropagated. Best child = most visits.
-4. **Training** — both sides self-play with MCTS; every position becomes a
-   (encoded board, MCTS visit distribution, game outcome) target. Loss is
-   policy cross-entropy + value MSE. More self-play → stronger model.
+4. **Training** — both sides self-play with MCTS (root Dirichlet noise,
+   opening temperature 1.0 then sharpened); every position becomes a
+   (encoded board, MCTS visit distribution, game outcome) target, mirrored
+   horizontally for free extra data. Loss is policy cross-entropy + value
+   MSE. More self-play → stronger model.
+5. **Evaluation** — `python -m connect4.evaluate --games 20 --sims 40` plays
+   MCTS, greedy-net, heuristic and random agents against each other and
+   reports wins/losses/draws, so strength changes are measured not assumed.
+
+### Online learner
+
+Finished games are buffered and a background thread periodically annotates
+them with MCTS and fine-tunes a copy of the model (plus a little self-play
+when human games are sparse). The candidate is promoted only if its loss on
+a held-out validation slice does not worsen (within 2%); otherwise it is
+rejected. Failed cycles keep the game buffer intact for the next attempt.
+Weights are swapped atomically and hot-reloaded by `model.get_net()`.
 
 ## Notes / limits
 
-* The trained model beats a random player convincingly (10/0 in quick
-  tests) and is playable; it is *not* a perfect solver. A deeper MCTS at
-  inference time (Hard) plays far better than the network alone.
+* The trained model beats a random player convincingly and is playable; it
+  is *not* a perfect solver. Deeper MCTS at inference time (Hard) plays far
+  better than the network alone.
 * To make it near-unbeatable, raise training games/depth and/or raise the
   inference MCTS depth.
-* The server keeps one shared session — fine for a single player, not
-  multi-user.
+* MCTS evaluates one leaf at a time on CPU (~0.3 s at Medium, ~1.1 s at Hard
+  per move on a typical machine); concurrent games share CPU threads.

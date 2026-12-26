@@ -3,30 +3,28 @@
 #   1. git init && git add -A && git commit && push to a new GitHub repo
 #   2. Render -> New -> Blueprint, pick that repo. This file auto-creates
 #      the web service.
-#   3. Add the DATABASE_URL env var (your Neon **Pooled** connection string)
-#      and make sure the schema is created (the app auto-creates tables on
-#      first boot, but you can also run the DDL in Neon's SQL editor).
+#   3. Provide the DATABASE_URL env var (your Neon **Pooled** connection
+#      string) when prompted. The app auto-creates tables on first boot.
 #
-# Neon (external) is not created by this blueprint — it's referenced by the
-# DATABASE_URL env var. Use Neon's **Pooled** connection string.
+# Neon (external) is not created by this blueprint. Use Neon's **Pooled**
+# connection string. Without DATABASE_URL the app falls back to local SQLite
+# (which is ephemeral on Render).
+#
+# The free plan sleeps after ~15 min idle; switch to a paid plan to stay warm.
 
 services:
   - type: web
     name: connect-four-ai
     region: oregon          # pick the closest; or "frankfurt", "singapore"
     runtime: python
-    plan: starter           # free tier sleeps; set to a paid plan to stay warm
-    # torch (CPU wheel) is declared in requirements.txt, so one line is enough.
-    buildCommand: pip install -r requirements.txt
+    plan: free
+    # Install the CPU-only torch wheel first, then the rest of the deps.
+    buildCommand: pip install torch --index-url https://download.pytorch.org/whl/cpu && pip install -r requirements.txt
     startCommand: python server.py
     healthCheckPath: /api/about
     envVars:
       # Render injects PORT automatically; the app binds 0.0.0.0:$PORT.
       - key: DATABASE_URL
-        # paste your Neon pooled connection string here (or set it in the
-        # dashboard under Environment after creating the service):
-        #   postgresql://user:pass@ep-xxx.region.aws.neon.tech/c4db?pool=true
-        value: ""
-      # Optional: set a different default difficulty / model path if needed.
+        sync: false          # set in the dashboard: postgresql://...neon.tech/c4db?pool=true
       - key: PYTHONUNBUFFERED
         value: "1"

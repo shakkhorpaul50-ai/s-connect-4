@@ -7,8 +7,6 @@ lowest empty cell of a column.
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 
 import numpy as np
 
@@ -92,6 +90,14 @@ class Board:
                 break
         self.to_move = P2 if self.to_move == P1 else P1
         return col
+
+    def copy(self) -> "Board":
+        """Return an independent copy of this position and history."""
+        nb = Board(self.rows, self.cols)
+        nb.state = self.state.copy()
+        nb.to_move = self.to_move
+        nb.history = list(self.history)
+        return nb
 
     # ------------------------------------------------------------------- lines
     def _find_winner(self) -> int | None:
