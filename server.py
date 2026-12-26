@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -149,12 +150,18 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if p == "/api/reset":
-            s, token, created = self._get_session(None, {
+            # Force a new session so the game truly resets — old cookie
+            # token is ignored and a fresh token is issued.
+            token = secrets.token_hex(16)
+            defaults = {
                 "first": payload.get("first", "player"),
-                "difficulty": payload.get("difficulty", "hard"),
+                "difficulty": payload.get("difficulty", "medium"),
                 "name": payload.get("name", ""),
-            })
-            # always (re-)issue the cookie so the browser's session sticks
+            }
+            s = GameSession(first=defaults["first"], difficulty=defaults["difficulty"], name=defaults["name"])
+            # Associate the new session with the sanitized user/name from payload
+            if payload.get("name"):
+                s.name = payload["name"][:32]
             self._write_json(200, s.state(), set_cookie=token)
 
         elif p == "/api/move":
