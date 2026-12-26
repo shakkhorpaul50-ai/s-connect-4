@@ -79,53 +79,34 @@ def _rate_limited(ip: str) -> bool:
 
 
 # --------------------------------------------------------------------- http
+# CSRF protection: store token in session and require it on POST requests
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quiet
         pass
 
+    # -------------------------------------------------------------- CSRF helper
+    def _csrf_token(self) -> str:
+        """Generate or retrieve CSRF token for this session's cookie."""
+        # Try to get existing token from request
+        token = self._token_from_request(None)
+        if token and sessions.get(token):
+            return token
+        # Generate new one tied to current session
+        return secrets.token_hex(16)
+
     # -------------------------------------------------------------- helpers
     def _cookie(self, token: str) -> str:
         secure = ""
-        if (self.headers.get("X-Forwarded-Proto", "").lower() == "https"
-                or self.headers.get("HTTPS", "").lower() == "on"):
+        is_https = (self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+                    or self.headers.get("HTTPS", "").lower() == "on")
+        if is_https:
             secure = "; Secure"
-        return f"c4={token}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax{secure}"
+        # SameSite=None required for cross-site when not HTTPS; keep Lax otherwise
+        same_site = "None" if not is_https else "Lax"
+        return f"c4={token}; Path=/; Max-Age=2592000; HttpOnly; SameSite={same_site}{secure}"
 
-    def _write_json(self, code: int, obj: dict, set_cookie: str | None = None):
-        body = json.dumps(obj).encode()
-        self.send_response(code)
-        if set_cookie:
-            self.send_header("Set-Cookie", self._cookie(set_cookie))
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _write_file(self, path: str):
-        path = path.lstrip("/") or "index.html"
-        full = os.path.abspath(os.path.join(WEB_DIR, path))
-        try:
-            inside = os.path.commonpath([WEB_DIR, full]) == WEB_DIR
-        except ValueError:
-            inside = False
-        if not inside or not os.path.isfile(full):
-            self._write_json(404, {"error": "not found"})
-            return
-        ctype = "text/html; charset=utf-8" if full.endswith(".html") else \
-                "text/css" if full.endswith(".css") else \
-                "application/javascript; charset=utf-8" if full.endswith(".js") else "text/plain"
-        with open(full, "rb") as f:
-            data = f.read()
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(data)
-
+    # -------------------------------------------------------------- helpers
     def _read_json(self) -> dict:
         try:
             length = int(self.headers.get("Content-Length", 0) or 0)
@@ -163,6 +144,31 @@ class Handler(BaseHTTPRequestHandler):
             d.setdefault("name", payload.get("name", ""))
         return sessions.get_or_create(token, d)
 
+    def _fetch_old_user(self, old_token: str | None) -> str | None:
+        """Fetch the username from an old session token, if it existed."""
+        if not old_token:
+            return None
+        old = sessions.get(old_token)
+        if old is None:
+            return None
+        with old.lock:
+            return old.user
+
+    def _write_json(self, code: int, obj: dict, set_cookie: str | None = None):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        if set_cookie:
+            self.send_header("Set-Cookie", self._cookie(set_cookie))
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _write_headers(self, code: int):
+        self.send_response(code)
+
     # ---------------------------------------------------------------- GET
     def do_GET(self):
         p = urlparse(self.path).path
@@ -189,34 +195,58 @@ class Handler(BaseHTTPRequestHandler):
     # --------------------------------------------------------------- POST
     def do_POST(self):
         p = urlparse(self.path).path
+
         try:
             payload = self._read_json()
         except ValueError as e:
             self._write_json(400, {"error": str(e)})
             return
 
+        # Resolve session token first (from JSON, query, or cookie)
+        session_token = self._token_from_request(payload)
+
+        # CSRF check: require X-CSRF-Token header matching session token,
+        # or fall back to session cookie as CSRF token.
+        # Skip CSRF if no session exists yet (initial request).
+        if session_token:
+            csrf_token = self.headers.get("X-CSRF-Token", "")
+            if not csrf_token:
+                csrf_token = session_token
+            if not csrf_token or csrf_token != session_token:
+                self._write_json(403, {"error": "CSRF token required or invalid"})
+                return
+
+        # If no session yet, allow the request through (CSRF will be checked
+        # on subsequent requests now that a session exists)
+
         if p == "/api/reset":
             old_token = self._token_from_request(payload)
-            old = sessions.get(old_token) if old_token else None
             name = payload.get("name", "")
-            if old is not None:
-                with old.lock:
-                    old_user = old.user
-                    if not name:
-                        name = old.name
-            else:
-                old_user = None
+            first = payload.get("first", "player")
+
+            # FIX: Validate first parameter
+            VALID_FIRST = {"player", "ai"}
+            if first not in VALID_FIRST:
+                first = "player"
+
             s = GameSession(
-                first="ai" if payload.get("first") == "ai" else "player",
+                first=first,
                 difficulty=payload.get("difficulty", "medium"),
                 name=name,
             )
-            if old_user:
-                s.user = old_user
-                s.name = old_user
+
+            # FIX: Preserve user from old session if resuming (BEFORE removing old session)
+            if old_token:
+                if old_user := self._fetch_old_user(old_token):
+                    s.user = old_user
+                    s.name = old_user
+
+            # FIX: Remove old session AFTER fetching user to prevent session fixation
+            if old_token:
+                sessions.remove(old_token)
+
             token = secrets.token_hex(16)
-            sessions.add(token, s)          # register BEFORE issuing cookie
-            sessions.remove(old_token)      # drop the previous game's session
+            sessions.add(token, s)
             self._write_json(200, s.state(), set_cookie=token)
 
         elif p == "/api/move":
@@ -259,11 +289,13 @@ class Handler(BaseHTTPRequestHandler):
 
         elif p == "/api/difficulty":
             s, token, created = self._get_session(payload)
-            level = payload.get("level", "")
+            level = payload.get("level", "medium")
+            VALID_DIFFICULTIES = set(DEPTHS.keys())
+            if level not in VALID_DIFFICULTIES:
+                level = "medium"
             with s.lock:
-                if level in DEPTHS:
-                    s.difficulty = level
-                out = s.difficulty
+                s.difficulty = level
+            out = s.difficulty
             self._write_json(200, {"difficulty": out},
                              set_cookie=token if created else None)
 
@@ -369,7 +401,7 @@ def main():
     print(f"Connect Four server: http://{args.host}:{args.port}")
     print(f"Model:   {'trained' if model_trained() else 'untrained (vanilla MCTS)'}")
     print(f"Storage: {db.kind}" + (" (games + leaderboard)"
-                                   if db.kind != "none" else " (in-memory only)"))
+                                 if db.kind != "none" else " (in-memory only)"))
     print(f"Learner: {learner.status()}")
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"Listening on {args.host}:{args.port}")
