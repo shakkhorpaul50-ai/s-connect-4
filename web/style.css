@@ -108,6 +108,83 @@ body {
     0 1px 0 #ffffff14 inset,
     0 20px 40px -18px #000c,
     0 0 0 1px #0006;
+  transition: box-shadow 0.3s ease;
+}
+
+/* The board frame glows in the active player's colour so you always
+   see at a glance whose move is being made. */
+.board-frame[data-turn="you"] {
+  box-shadow:
+    0 1px 0 #ffffff14 inset,
+    0 20px 40px -18px #000c,
+    0 0 0 2px color-mix(in srgb, var(--you) 65%, transparent),
+    0 0 26px -4px color-mix(in srgb, var(--you) 55%, transparent);
+}
+.board-frame[data-turn="ai"] {
+  box-shadow:
+    0 1px 0 #ffffff14 inset,
+    0 20px 40px -18px #000c,
+    0 0 0 2px color-mix(in srgb, var(--ai) 65%, transparent),
+    0 0 26px -4px color-mix(in srgb, var(--ai) 55%, transparent);
+}
+
+/* The big, unmistakable turn banner sitting directly above the board. */
+.turn-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: min(560px, 92%);
+  justify-content: center;
+  padding: 9px 18px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  font-family: "Space Grotesk", sans-serif;
+  font-size: 1rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  transition: background 0.3s ease, border-color 0.3s ease, color 0.3s ease;
+}
+.turn-banner .tb-dot {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--ink-dim);
+  flex: none;
+  transition: background 0.3s ease, box-shadow 0.3s ease;
+}
+.turn-banner[data-turn="you"] {
+  background: color-mix(in srgb, var(--you) 16%, var(--panel-2));
+  border-color: color-mix(in srgb, var(--you) 55%, transparent);
+  color: var(--you);
+}
+.turn-banner[data-turn="you"] .tb-dot {
+  background: var(--you);
+  box-shadow: 0 0 10px 1px color-mix(in srgb, var(--you) 70%, transparent);
+  animation: turnBlink 1.1s ease-in-out infinite;
+}
+.turn-banner[data-turn="ai"] {
+  background: color-mix(in srgb, var(--ai) 16%, var(--panel-2));
+  border-color: color-mix(in srgb, var(--ai) 55%, transparent);
+  color: var(--ai);
+}
+.turn-banner[data-turn="ai"] .tb-dot {
+  background: var(--ai);
+  box-shadow: 0 0 10px 1px color-mix(in srgb, var(--ai) 70%, transparent);
+  animation: turnBlink 1.1s ease-in-out infinite;
+}
+.turn-banner[data-turn="draw"] {
+  background: color-mix(in srgb, var(--good) 16%, var(--panel-2));
+  border-color: color-mix(in srgb, var(--good) 45%, transparent);
+  color: var(--good);
+}
+.turn-banner[data-turn="draw"] .tb-dot {
+  background: var(--good);
+  box-shadow: 0 0 10px 1px color-mix(in srgb, var(--good) 60%, transparent);
+}
+@keyframes turnBlink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
 }
 
 .board {
@@ -219,8 +296,12 @@ body {
   border-radius: 10px;
   padding: 14px 16px;
 }
+.status-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
 .status-turn {
-  display: block;
   font-family: "Space Grotesk", sans-serif;
   font-size: 1.15rem;
   font-weight: 600;
@@ -231,6 +312,19 @@ body {
   font-size: 0.85rem;
   margin-top: 2px;
 }
+/* Small mirrored piece-dot in the side panel, same colours as the banner */
+.turn-dot {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--ink-dim);
+  flex: none;
+  transition: background 0.3s ease;
+}
+.turn-dot.you { background: var(--you); }
+.turn-dot.ai { background: var(--ai); }
+.turn-dot.draw { background: var(--good); }
+.turn-dot.pulse { animation: turnBlink 1.1s ease-in-out infinite; }
 .status.win-you { border-color: var(--good); }
 .status.win-you .status-turn { color: var(--good); }
 .status.win-ai { border-color: var(--bad); }

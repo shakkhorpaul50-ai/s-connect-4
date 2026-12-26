@@ -104,29 +104,51 @@
 
   function renderStatus() {
     const s = $("status");
-    const turn = $("turnLabel"), sub = $("turnSub");
+    const turn = $("turnLabel"), sub = $("turnSub"), dot = $("turnDot");
+    const banner = $("turnBanner"), bannerText = $("bannerText"), frame = $("boardFrame");
     s.classList.remove("win-you", "win-ai");
+    banner.dataset.turn = "neutral";
+    frame.dataset.turn = "neutral";
+    dot.className = "turn-dot";
+
     if (state.outcome === "you") {
       s.classList.add("win-you");
+      banner.dataset.turn = "you"; frame.dataset.turn = "you";
+      bannerText.textContent = "You win! 🎉";
       turn.textContent = "You win! 🎉";
       sub.textContent = "Nice game.";
+      dot.className = "turn-dot you";
       $("hint").textContent = "Press “New game” to play again.";
     } else if (state.outcome === "ai") {
       s.classList.add("win-ai");
+      banner.dataset.turn = "ai"; frame.dataset.turn = "ai";
+      bannerText.textContent = "AI wins 🤖";
       turn.textContent = "AI wins";
       sub.textContent = "Better luck next time.";
+      dot.className = "turn-dot ai";
       $("hint").textContent = "Press “New game” to play again.";
     } else if (state.outcome === "draw") {
+      banner.dataset.turn = "draw"; frame.dataset.turn = "draw";
+      bannerText.textContent = "Draw";
       turn.textContent = "Draw";
       sub.textContent = "Board is full.";
+      dot.className = "turn-dot draw";
       $("hint").textContent = "Press “New game” to play again.";
     } else if (state.your_turn) {
+      banner.dataset.turn = "you"; frame.dataset.turn = "you";
+      bannerText.textContent = "Your turn";
       turn.textContent = "Your turn";
       sub.textContent = `Move ${state.board.history.length + 1} — pick a column`;
+      dot.className = "turn-dot you pulse";
       $("hint").textContent = "";
     } else {
-      turn.textContent = "AI is thinking…";
-      sub.textContent = state.ai_last_ms ? `last move took ${Math.round(state.ai_last_ms)} ms` : "";
+      banner.dataset.turn = "ai"; frame.dataset.turn = "ai";
+      bannerText.textContent = "AI is thinking…";
+      turn.textContent = "AI's turn";
+      sub.textContent = state.ai_last_ms
+        ? `thinking… last move took ${Math.round(state.ai_last_ms)} ms`
+        : "thinking…";
+      dot.className = "turn-dot ai pulse";
       $("hint").textContent = "";
     }
   }

@@ -25,7 +25,11 @@
 
   <main class="layout">
     <section class="board-wrap">
-      <div class="board-frame">
+      <div class="turn-banner" id="turnBanner" data-turn="you" role="status" aria-live="polite">
+        <span class="tb-dot" aria-hidden="true"></span>
+        <span class="tb-text" id="bannerText">Your turn</span>
+      </div>
+      <div class="board-frame" id="boardFrame" data-turn="you">
         <div class="board" id="board" role="grid" aria-label="Connect Four board"></div>
       </div>
       <div class="drop-shadow" id="dropShadow"></div>
@@ -33,7 +37,10 @@
 
     <aside class="panel">
       <div class="status" id="status">
-        <span class="status-turn" id="turnLabel">Your turn</span>
+        <div class="status-row">
+          <span class="turn-dot" id="turnDot"></span>
+          <span class="status-turn" id="turnLabel">Your turn</span>
+        </div>
         <span class="status-sub" id="turnSub">Pick a column</span>
       </div>
 
