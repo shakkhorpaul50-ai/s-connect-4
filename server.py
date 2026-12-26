@@ -271,6 +271,7 @@ def main():
     global db
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8321)))
+    ap.add_argument("--difficulty", type=str, default=os.environ.get("C4_DIFFICULTY", "medium"))
     ap.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
     args = ap.parse_args()
 

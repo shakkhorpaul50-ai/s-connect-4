@@ -210,7 +210,7 @@
     busy = true;
     try {
       const who = document.querySelector("#first button.on")?.dataset.first || "player";
-      const diff = document.querySelector("#difficulty button.on")?.dataset.level || "hard";
+      const diff = document.querySelector("#difficulty button.on")?.dataset.level || "medium";
       state = await api("/api/reset", { first: who, difficulty: diff, name });
       epoch++;                              // any in-flight AI reply is now stale
       render(false);

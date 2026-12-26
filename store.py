@@ -43,7 +43,7 @@ DEPTHS = {"easy": 40, "medium": 160, "hard": 600}
 class GameSession:
     """One player's active game against the AI."""
 
-    def __init__(self, first: str = "player", difficulty: str = "hard", name: str = ""):
+    def __init__(self, first: str = "player", difficulty: str = "medium", name: str = ""):
         self.board = Board()
         self.ai_first = (first == "ai")
         self.difficulty = difficulty if difficulty in DEPTHS else "hard"
