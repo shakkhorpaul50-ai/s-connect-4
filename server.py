@@ -169,6 +169,34 @@ class Handler(BaseHTTPRequestHandler):
     def _write_headers(self, code: int):
         self.send_response(code)
 
+    def _write_file(self, path: str):
+        """Serve a static file from the web directory, handling 404."""
+        path = path.lstrip("/") or "index.html"
+        full = os.path.abspath(os.path.join(WEB_DIR, path))
+        try:
+            inside = os.path.commonpath([WEB_DIR, full]) == WEB_DIR
+        except ValueError:
+            inside = False
+        if not inside or not os.path.isfile(full):
+            self._write_json(404, {"error": "not found"})
+            return
+        if full.endswith(".html"):
+            ctype = "text/html; charset=utf-8"
+        elif full.endswith(".css"):
+            ctype = "text/css"
+        elif full.endswith(".js"):
+            ctype = "application/javascript; charset=utf-8"
+        else:
+            ctype = "text/plain"
+        with open(full, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
+
     # ---------------------------------------------------------------- GET
     def do_GET(self):
         p = urlparse(self.path).path
