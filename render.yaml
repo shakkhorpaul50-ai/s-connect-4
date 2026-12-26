@@ -16,10 +16,8 @@ services:
     region: oregon          # pick the closest; or "frankfurt", "singapore"
     runtime: python
     plan: starter           # free tier sleeps; set to a paid plan to stay warm
-    # CPU torch wheel keeps the image small & the build fast.
-    buildCommand: >-
-      pip install -r requirements.txt
-      && pip install torch --index-url https://download.pytorch.org/whl/cpu
+    # torch (CPU wheel) is declared in requirements.txt, so one line is enough.
+    buildCommand: pip install -r requirements.txt
     startCommand: python server.py
     healthCheckPath: /api/about
     envVars:

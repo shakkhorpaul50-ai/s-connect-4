@@ -1,6 +1,6 @@
 numpy>=1.26
 psycopg[binary]>=3.1
-
-# torch is installed separately in the Render buildCommand with the CPU
-# wheel index (see render.yaml). Install it locally with:
-#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+# CPU-only torch (the default PyPI build drags in multi-GB CUDA deps).
+# Per-requirement --index-url override (PEP 709, pip >= 24.2) applies from
+# this line onward, so numpy/psycopg above still come from PyPI.
+torch --index-url https://download.pytorch.org/whl/cpu
