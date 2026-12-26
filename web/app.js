@@ -1,0 +1,286 @@
+/* Connect Four frontend — talks to the local AI server via JSON. */
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const boardEl = $("board");
+  const ROWS = 6, COLS = 7;
+
+  let state = null;          // last state payload
+  let busy = false;
+  let name = loadName();
+
+  function loadName() {
+    try { return localStorage.getItem("c4name") || ""; } catch { return ""; }
+  }
+
+  // ---------------------------------------------------------------- build
+  function buildBoard() {
+    boardEl.innerHTML = "";
+    const cells = [];
+    for (let r = 0; r < ROWS; r++) {
+      cells.push([]);
+      for (let c = 0; c < COLS; c++) {
+        const el = document.createElement("div");
+        el.className = "cell";
+        el.dataset.r = r; el.dataset.c = c;
+        el.tabIndex = 0;
+        el.setAttribute("role", "gridcell");
+        el.setAttribute("aria-label", `row ${r + 1} column ${c + 1}`);
+        el.addEventListener("click", () => onColumn(c));
+        el.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onColumn(c); }
+        });
+        boardEl.appendChild(el);
+        cells[r].push(el);
+      }
+    }
+    boardEl._cells = cells;
+  }
+
+  const cells = () => boardEl._cells;
+
+  // ---------------------------------------------------------------- render
+  function pieceFor(v, you) { return v === you ? "you" : "ai"; }
+
+  function render(animateLast = false) {
+    if (!state) return;
+    const b = state.board;
+    const winSet = new Set();
+    if (b.winner && state.winning_line) {
+      for (const [r, c] of state.winning_line) winSet.add(r * COLS + c);
+    }
+    const canPlay = state.your_turn && !busy;
+
+    let lastCol = -1, lastTop = -1;
+    if (animateLast && b.history.length) {
+      lastCol = b.history[b.history.length - 1];
+      for (let r = 0; r < ROWS; r++) {
+        if (b.state[r][lastCol] !== 0) { lastTop = r; break; }
+      }
+    }
+
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        const slotEl = cells()[r][c];
+        const v = b.state[r][c];
+        const isNew = r === lastTop && c === lastCol;
+        let p = slotEl.querySelector(".piece");
+        if (v === 0) {
+          if (p) p.remove();
+        } else if (!p) {
+          p = document.createElement("div");
+          p.className = "piece " + pieceFor(v, state.you);
+          if (isNew) p.dataset.new = "1";
+          slotEl.appendChild(p);
+        }
+        if (p) p.classList.toggle("win", winSet.has(r * COLS + c));
+        slotEl.classList.toggle("drop-able", canPlay && !b.legal_moves.includes(c));
+      }
+    }
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+        const p = cells()[r][c].querySelector(".piece");
+        if (p && p.dataset.new) { p.classList.add("land"); p.dataset.new = ""; }
+      }
+    }));
+
+    boardEl.classList.toggle("disabled", !canPlay);
+    renderStatus();
+    const finished = gameOver();
+    $("undo").disabled = busy || finished || state.board.history.length < 2;
+    if (finished) loadHistory();
+  }
+
+  function gameOver() {
+    return state.outcome !== null && state.outcome !== undefined;
+  }
+
+  function renderStatus() {
+    const s = $("status");
+    const turn = $("turnLabel"), sub = $("turnSub");
+    s.classList.remove("win-you", "win-ai");
+    if (state.outcome === "you") {
+      s.classList.add("win-you");
+      turn.textContent = "You win! 🎉";
+      sub.textContent = "Nice game.";
+      $("hint").textContent = "Press “New game” to play again.";
+    } else if (state.outcome === "ai") {
+      s.classList.add("win-ai");
+      turn.textContent = "AI wins";
+      sub.textContent = "Better luck next time.";
+      $("hint").textContent = "Press “New game” to play again.";
+    } else if (state.outcome === "draw") {
+      turn.textContent = "Draw";
+      sub.textContent = "Board is full.";
+      $("hint").textContent = "Press “New game” to play again.";
+    } else if (state.your_turn) {
+      turn.textContent = "Your turn";
+      sub.textContent = `Move ${state.board.history.length + 1} — pick a column`;
+      $("hint").textContent = "";
+    } else {
+      turn.textContent = "AI is thinking…";
+      sub.textContent = state.ai_last_ms ? `last move took ${Math.round(state.ai_last_ms)} ms` : "";
+      $("hint").textContent = "";
+    }
+  }
+
+  // ---------------------------------------------------------------- api
+  async function api(path, body) {
+    const res = await fetch(path, {
+      method: body ? "POST" : "GET",
+      headers: body ? { "Content-Type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    let data;
+    try { data = await res.json(); } catch { data = {}; }
+    if (!res.ok) {
+      const err = new Error(data.error || res.statusText);
+      err.conflict = !!data.conflict;
+      throw err;
+    }
+    return data;
+  }
+
+  async function onColumn(c) {
+    if (busy || !state || !state.your_turn || gameOver()) return;
+    if (!state.board.legal_moves.includes(c)) return;
+    busy = true;
+    try {
+      state = await api("/api/move", { col: c, name });
+      render(true);
+    } catch (e) {
+      if (!e.conflict) flashHint(e.message);
+    } finally { busy = false; }
+  }
+
+  async function newGame() {
+    busy = true;
+    try {
+      const who = document.querySelector("#first button.on")?.dataset.first || "player";
+      const diff = document.querySelector("#difficulty button.on")?.dataset.level || "hard";
+      state = await api("/api/reset", { first: who, difficulty: diff, name });
+      render(false);
+      if (!state.your_turn) flashHint("AI is moving…");
+      loadLeaderboard();
+    } catch (e) { flashHint(e.message); }
+    finally { busy = false; }
+  }
+
+  async function undo() {
+    if (busy || !state || gameOver()) return;
+    busy = true;
+    try {
+      state = await api("/api/undo", { name });
+      render(false);
+    } catch (e) { if (e.message !== "nothing to undo") flashHint(e.message); }
+    finally { busy = false; }
+  }
+
+  function flashHint(msg) { $("hint").textContent = msg; }
+
+  // ---------------------------------------------------------------- misc
+  function playerName() {
+    const v = $("playerName").value.trim() || "anonymous";
+    localStorage.setItem("c4name", v);
+    name = v;
+    return v;
+  }
+
+  async function loadLeaderboard() {
+    try {
+      const r = await api("/api/leaderboard");
+      const lb = $("leaderboard");
+      lb.innerHTML = "";
+      if (!r.leaderboard.length) {
+        lb.innerHTML = '<li class="lb-empty">No games recorded yet.</li>';
+        return;
+      }
+      r.leaderboard.forEach((row, i) => {
+        const li = document.createElement("li");
+        li.className = "lb-row" + (row.user_id === name ? " me" : "");
+        li.innerHTML = `<span class="lb-rank">${i + 1}</span>
+          <span class="lb-name">${escapeHtml(row.user_id)}</span>
+          <span class="lb-nums">${row.wins}W ${row.losses}L ${row.draws}D</span>`;
+        lb.appendChild(li);
+      });
+    } catch { /* DB may be off; ignore */ }
+  }
+
+  async function loadHistory() {
+    try {
+      const r = await api("/api/history");
+      const ul = $("myHistory");
+      ul.innerHTML = "";
+      const games = r.games || [];
+      if (!games.length) {
+        ul.innerHTML = '<li class="lb-empty">Play a few games first.</li>';
+        return;
+      }
+      games.forEach((g) => {
+        const li = document.createElement("li");
+        li.className = "lh-row";
+        const label = g.result === "you" ? "W" : g.result === "ai" ? "L" : "D";
+        li.innerHTML = `<span class="lh-res ${g.result}">${label}</span>
+          <span class="lh-meta">${g.difficulty} · ${g.moves.length} moves ·
+          ${Math.round((g.duration_ms || 0) / 1000)}s</span>`;
+        li.title = "Moves: " + g.moves.join(", ");
+        ul.appendChild(li);
+      });
+    } catch { /* ignore */ }
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  // ---------------------------------------------------------------- wiring
+  $("playerName").value = name;
+  $("playerName").addEventListener("change", () => {
+    playerName();
+    api("/api/name", { name }).then(loadLeaderboard).catch(() => {});
+  });
+  document.querySelectorAll("#difficulty button").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll("#difficulty button")
+        .forEach((x) => x.classList.toggle("on", x === b));
+      api("/api/difficulty", { level: b.dataset.level, name })
+        .then((r) => flashHint("Now thinking at " + r.difficulty + "."))
+        .catch(() => {});
+    });
+  });
+  document.querySelectorAll("#first button").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll("#first button")
+        .forEach((x) => x.classList.toggle("on", x === b));
+    });
+  });
+  $("newGame").addEventListener("click", newGame);
+  $("undo").addEventListener("click", undo);
+  window.addEventListener("keydown", (e) => {
+    if (e.target === $("playerName")) return;
+    if (e.key >= "1" && e.key <= "7") onColumn(Number(e.key) - 1);
+  });
+
+  // model badge
+  fetch("/api/about").then((r) => r.json()).then((a) => {
+    const badge = $("modelBadge");
+    const t = $("modelText");
+    if (a.model_trained) {
+      badge.classList.add("trained");
+      t.textContent = "trained NN + MCTS";
+    } else {
+      t.textContent = "untrained NN + MCTS";
+    }
+    if (a.db && a.db !== "none") {
+      t.textContent += " · " + (a.db === "postgres" ? "Neon" : "sqlite");
+    }
+  }).catch(() => { $("modelText").textContent = "AI offline"; });
+
+  // boot
+  buildBoard();
+  api("/api/state").then((s) => { state = s; render(false); }).catch((e) => flashHint(e.message));
+  loadLeaderboard();
+  loadHistory();
+})();

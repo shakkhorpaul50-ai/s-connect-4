@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Connect Four · AI</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="brand">
+      <div class="brand-dots" aria-hidden="true">
+        <span></span><span></span><span></span><span></span>
+      </div>
+      <h1>Connect&nbsp;Four</h1>
+    </div>
+    <div class="model-badge" id="modelBadge" title="AI model status">
+      <span class="dot" id="modelDot"></span>
+      <span id="modelText">loading…</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="board-wrap">
+      <div class="board-frame">
+        <div class="board" id="board" role="grid" aria-label="Connect Four board"></div>
+      </div>
+      <div class="drop-shadow" id="dropShadow"></div>
+    </section>
+
+    <aside class="panel">
+      <div class="status" id="status">
+        <span class="status-turn" id="turnLabel">Your turn</span>
+        <span class="status-sub" id="turnSub">Pick a column</span>
+      </div>
+
+      <div class="controls">
+        <div class="field name-field">
+          <label for="playerName">Name</label>
+          <input type="text" id="playerName" maxlength="32" placeholder="anonymous" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="difficulty">Difficulty</label>
+          <div class="seg" id="difficulty">
+            <button data-level="easy">Easy</button>
+            <button data-level="medium">Medium</button>
+            <button data-level="hard" class="on">Hard</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="first">First move</label>
+          <div class="seg" id="first">
+            <button data-first="player" class="on">You</button>
+            <button data-first="ai">AI</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button class="btn primary" id="newGame">New game</button>
+        <button class="btn" id="undo">Undo</button>
+      </div>
+
+      <p class="hint" id="hint"></p>
+
+      <details class="leader" id="leaderWrap">
+        <summary>Leaderboard</summary>
+        <ol id="leaderboard" class="lb">
+          <li class="lb-empty">No games recorded yet.</li>
+        </ol>
+      </details>
+
+      <details class="leader" id="historyWrap">
+        <summary>My recent games</summary>
+        <ul id="myHistory" class="lh">
+          <li class="lb-empty">Play a few games first.</li>
+        </ul>
+      </details>
+    </aside>
+  </main>
+</div>
+
+<template id="rowTemplate"><div class="row"></div></template>
+<script src="app.js"></script>
+</body>
+</html>
