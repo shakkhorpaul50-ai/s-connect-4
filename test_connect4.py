@@ -99,3 +99,55 @@ def test_mcts_with_root_noise_is_reproducible_with_rng():
                         rng=np.random.default_rng(7))
     assert c1 == c2
     assert c1 in b.legal_moves()
+
+
+class _BiasedNet(ConnectFourNet):
+    """Always prefers one column so search alone cannot find tactics."""
+
+    def __init__(self, favourite: int):
+        super().__init__()
+        self.favourite = favourite
+
+    def forward(self, x):
+        import torch
+        n = x.shape[0]
+        moves = torch.full((n, 7), -5.0)
+        moves[:, self.favourite] = 5.0
+        return moves, torch.full((n,), 0.5)
+
+
+def _board_from_moves(moves):
+    b = Board()
+    for col in moves:
+        b.make_move(col)
+    return b
+
+
+def test_mcts_takes_immediate_win_despite_biased_prior():
+    b = _board_from_moves((0, 4, 1, 5, 2, 6))
+    col, root, _ = run_mcts(_BiasedNet(0), b, num_simulations=8)
+    assert col == 3
+    assert set(root.children) == {3}
+
+
+def test_mcts_blocks_immediate_loss_despite_biased_prior():
+    b = _board_from_moves((2, 4, 0, 3, 4, 5))
+    col, root, _ = run_mcts(_BiasedNet(0), b, num_simulations=8)
+    assert col == 6
+    assert set(root.children) == {6}
+
+
+def test_trained_mcts_blocks_immediate_loss_at_every_budget():
+    from model import get_net
+    b = _board_from_moves((2, 4, 0, 3, 4, 5))
+    for sims in (40, 160, 600):
+        col, _, _ = run_mcts(get_net(), b, num_simulations=sims)
+        assert col == 6
+
+
+def test_trained_mcts_blocks_immediate_loss_in_complex_position():
+    from model import get_net
+    b = _board_from_moves((1, 2, 4, 1, 2, 2, 5, 4, 0, 5, 5, 2, 2, 0,
+                           2, 6, 3, 4, 5, 1, 1, 6))
+    col, _, _ = run_mcts(get_net(), b, num_simulations=160)
+    assert col == 3
