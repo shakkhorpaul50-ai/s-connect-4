@@ -3,40 +3,67 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Connect Four · AI</title>
+<title>Connect Four · Neural MCTS Arena</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="app">
   <header class="top">
     <div class="brand">
-      <div class="brand-dots" aria-hidden="true">
-        <span></span><span></span><span></span><span></span>
+      <div class="brand-mark" aria-hidden="true">
+        <div class="brand-dots">
+          <span></span><span></span><span></span><span></span>
+        </div>
       </div>
-      <h1>Connect&nbsp;Four</h1>
+      <div class="brand-copy">
+        <span class="eyebrow">Neural MCTS Arena</span>
+        <h1>Connect <span>Four</span></h1>
+      </div>
     </div>
-    <div class="model-badge" id="modelBadge" title="AI model status">
-      <span class="dot" id="modelDot"></span>
-      <span id="modelText">loading…</span>
+    <div class="top-right">
+      <div class="specs" aria-hidden="true">
+        <span>7 × 6</span>
+        <span>MCTS + NN</span>
+      </div>
+      <div class="model-badge" id="modelBadge" title="AI model status">
+        <span class="dot" id="modelDot"></span>
+        <span id="modelText">loading…</span>
+      </div>
     </div>
   </header>
 
   <main class="layout">
-    <section class="board-wrap">
+    <section class="board-wrap" aria-label="Game board">
+      <div class="stage-bar">
+        <span class="stage-label"><i aria-hidden="true"></i>Live board</span>
+        <span class="stage-meta">Four in a row wins</span>
+      </div>
       <div class="turn-banner" id="turnBanner" data-turn="you" role="status" aria-live="polite">
+        <span class="tb-tag" aria-hidden="true">Status</span>
         <span class="tb-dot" aria-hidden="true"></span>
         <span class="tb-text" id="bannerText">Your turn</span>
       </div>
       <div class="board-frame" id="boardFrame" data-turn="you">
+        <span class="corner tl" aria-hidden="true"></span>
+        <span class="corner tr" aria-hidden="true"></span>
+        <span class="corner bl" aria-hidden="true"></span>
+        <span class="corner br" aria-hidden="true"></span>
         <div class="board" id="board" role="grid" aria-label="Connect Four board"></div>
       </div>
       <div class="drop-shadow" id="dropShadow"></div>
     </section>
 
-    <aside class="panel">
+    <aside class="panel" aria-label="Match controls">
+      <div class="panel-head">
+        <span class="panel-title">Control Deck</span>
+        <span class="panel-code">CF / 01</span>
+      </div>
+
       <div class="status" id="status">
+        <span class="status-kicker">Match status</span>
         <div class="status-row">
           <span class="turn-dot" id="turnDot"></span>
           <span class="status-turn" id="turnLabel">Your turn</span>
@@ -51,8 +78,8 @@
                  autocapitalize="none" spellcheck="false">
           <input type="password" id="password" minlength="8" placeholder="password" autocomplete="current-password">
           <div class="actions auth-actions">
-            <button class="btn primary" id="signIn">Sign in</button>
-            <button class="btn" id="register">Create account</button>
+            <button type="button" class="btn primary" id="signIn">Sign in</button>
+            <button type="button" class="btn" id="register">Create account</button>
           </div>
           <p class="hint auth-hint" id="authHint"></p>
         </div>
@@ -61,7 +88,7 @@
           <label>Account</label>
           <div class="signed-in-row">
             <span class="user-chip" id="signedInName">—</span>
-            <button class="btn small" id="signOut">Sign out</button>
+            <button type="button" class="btn small" id="signOut">Sign out</button>
           </div>
         </div>
 
@@ -87,8 +114,8 @@
       </div>
 
       <div class="actions">
-        <button class="btn primary" id="newGame">New game</button>
-        <button class="btn" id="undo">Undo</button>
+        <button type="button" class="btn primary" id="newGame">New game</button>
+        <button type="button" class="btn" id="undo">Undo</button>
       </div>
 
       <p class="hint" id="hint"></p>

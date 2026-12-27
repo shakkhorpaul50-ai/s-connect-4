@@ -34,6 +34,17 @@
         el.addEventListener("keydown", (e) => {
           if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onColumn(c); }
         });
+        const setColHover = (on) => {
+          const grid = boardEl._cells;
+          if (!grid) return;
+          for (let rr = 0; rr < ROWS; rr++) grid[rr][c].classList.toggle("col-hover", on);
+        };
+        el.addEventListener("pointerenter", (e) => {
+          if (e.pointerType !== "touch") setColHover(true);
+        });
+        el.addEventListener("pointerleave", (e) => {
+          if (e.pointerType !== "touch") setColHover(false);
+        });
         boardEl.appendChild(el);
         cells[r].push(el);
       }
@@ -117,15 +128,15 @@
     if (state.outcome === "you") {
       s.classList.add("win-you");
       banner.dataset.turn = "you"; frame.dataset.turn = "you";
-      bannerText.textContent = "You win! 🎉";
-      turn.textContent = "You win! 🎉";
+      bannerText.textContent = "You win!";
+      turn.textContent = "You win!";
       sub.textContent = "Nice game.";
       dot.className = "turn-dot you";
       $("hint").textContent = "Press “New game” to play again.";
     } else if (state.outcome === "ai") {
       s.classList.add("win-ai");
       banner.dataset.turn = "ai"; frame.dataset.turn = "ai";
-      bannerText.textContent = "AI wins 🤖";
+      bannerText.textContent = "AI wins";
       turn.textContent = "AI wins";
       sub.textContent = "Better luck next time.";
       dot.className = "turn-dot ai";
