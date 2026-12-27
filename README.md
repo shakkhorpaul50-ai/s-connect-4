@@ -25,6 +25,7 @@ connect4/
   mcts.py      MCTS planner (the "AI brain")
   train.py     self-play trainer + CLI (mirror augmentation, root noise)
   evaluate.py  head-to-head agent benchmark (MCTS / greedy / heuristic / random)
+  heuristics.py four-heuristic alpha-beta study (H1-H4 + round robin)
   model.pt     trained checkpoint (committed so a deploy starts strong)
 web/           index.html / app.js / style.css  (the UI)
 server.py      stdlib HTTP server: serves web/ and exposes a JSON API
@@ -121,9 +122,11 @@ Click a column (or press keys **1–7**) to drop your piece. The AI replies.
 2. **Network** — a 3-conv ResNet trunk feeds two heads: a 7-wide
    *move* head (how good each column looks) and a *value* head
    (probability the to-move side wins).
-3. **MCTS** — a fixed number of playouts. Each playout descends with PUCT
-   (mean Q + prior bonus), the network evaluates the leaf, the result is
-   backpropagated. Best child = most visits.
+3. **MCTS** — a fixed number of playouts. Before expanding a node, it checks
+   one-move tactics: take an immediate win, or if the opponent can win next
+   move, only consider the blocking columns. Each playout then descends with
+   PUCT (mean Q + prior bonus), the network evaluates the leaf, and the result
+   is backpropagated. Best child = most visits.
 4. **Training** — both sides self-play with MCTS (root Dirichlet noise,
    opening temperature 1.0 then sharpened); every position becomes a
    (encoded board, MCTS visit distribution, game outcome) target, mirrored
